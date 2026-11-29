@@ -19,6 +19,7 @@ from app.interfaces.http.routers import (
     cardapio,
     comandas,
     dashboard,
+    dispositivos,
     estoque,
     eventos,
     financeiro,
@@ -75,6 +76,7 @@ def create_app() -> FastAPI:
         dashboard.router,
         bot.router,
         eventos.router,
+        dispositivos.router,
         whatsapp_webhook.router,
     ):
         app.include_router(router)

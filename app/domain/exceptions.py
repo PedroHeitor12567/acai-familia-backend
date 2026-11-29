@@ -187,3 +187,11 @@ class ConexaoNaoSuportada(DomainError):
 
 class GatewayIndisponivel(DomainError):
     """O gateway do WhatsApp (Evolution) não respondeu ou recusou a chamada."""
+
+
+class CodigoPareamentoInvalido(DomainError):
+    """Codigo de pareamento desconhecido, expirado ou ja usado (a mensagem nao distingue)."""
+
+
+class DispositivoNaoEncontrado(DomainError):
+    pass

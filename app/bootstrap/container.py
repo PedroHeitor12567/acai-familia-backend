@@ -40,6 +40,7 @@ from app.application.bot.use_cases.worker import (
     UowFactory,
 )
 from app.application.dashboard.ports import DashboardQueries
+from app.application.dispositivos.notificar_push import EnviadorPush, NotificadorComPush
 from app.application.seguranca.ports import LoginThrottle, PasswordHasher, TokenService
 from app.application.unit_of_work import UnitOfWork
 from app.application.usuarios.use_cases.alterar_propria_senha import AlterarPropriaSenha
@@ -73,6 +74,7 @@ from app.infrastructure.redis.worker import (
 from app.infrastructure.security.hashing import Argon2Hasher
 from app.infrastructure.security.jwt_service import JwtService
 from app.infrastructure.security.rate_limit import InMemoryLoginThrottle
+from app.infrastructure.webpush import WebPushVapid
 from app.infrastructure.whatsapp.assinatura import SegurancaWebhookEvolution, SegurancaWebhookMeta
 from app.infrastructure.whatsapp.cloud_api import CloudApiMensageiro
 from app.infrastructure.whatsapp.evolution import EvolutionGateway, extrair_mensagens_evolution
@@ -262,8 +264,19 @@ def get_fluxo_eventos() -> FluxoEventos:
     return lambda: fluxo_sse(get_broadcaster())
 
 
+def get_enviador_push(settings: Settings | None = None) -> EnviadorPush | None:
+    """Web Push só existe com as chaves VAPID no ambiente; sem elas, só o SSE."""
+    s = settings or get_settings()
+    if not s.push_configurado or s.vapid_private_key is None or s.vapid_subject is None:
+        return None
+    return WebPushVapid(s.vapid_private_key.get_secret_value(), s.vapid_subject)
+
+
 def get_notificador() -> Notificador:
-    return get_broadcaster()
+    """SSE para o painel aberto + Web Push para os celulares pareados (se configurado)."""
+    return NotificadorComPush(
+        get_broadcaster(), build_uow_factory(get_session_factory()), get_enviador_push()
+    )
 
 
 def get_limitador() -> LimitadorMensagens:

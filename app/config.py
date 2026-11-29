@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     bot_gemini_max_dia: int = Field(default=2000, ge=1)
     bot_retencao_dias: int = Field(default=30, ge=1)
 
+    # --- avisos no celular por Web Push (opcional; sem as chaves só o SSE com a aba aberta) ---
+    # Gere o par com `python -m scripts.gerar_vapid` (ou `vapid --gen`).
+    vapid_private_key: SecretStr | None = None
+    vapid_public_key: str | None = None  # base64url, o que o front passa ao `subscribe`
+    vapid_subject: str | None = None  # `mailto:` do responsável (exigido pelos serviços de push)
+
     # --- worker durável do bot (Fase 6) ---
     bot_worker_poll_s: float = Field(default=1.0, gt=0)
     bot_worker_timeout_s: int = Field(default=120, ge=1)
@@ -102,6 +108,15 @@ class Settings(BaseSettings):
         except (ZoneInfoNotFoundError, ValueError) as erro:
             raise ValueError(f"TIMEZONE inválido: {nome}") from erro
         return nome
+
+    @property
+    def push_configurado(self) -> bool:
+        return bool(
+            self.vapid_private_key
+            and self.vapid_private_key.get_secret_value()
+            and self.vapid_public_key
+            and self.vapid_subject
+        )
 
     @property
     def is_production(self) -> bool:

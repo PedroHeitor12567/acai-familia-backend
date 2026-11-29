@@ -5,6 +5,9 @@ from app.infrastructure.persistence.bot.repository import SqlAlchemyBotRepositor
 from app.infrastructure.persistence.caixa.repository import SqlAlchemyCaixaRepository
 from app.infrastructure.persistence.cardapio.repository import SqlAlchemyCardapioRepository
 from app.infrastructure.persistence.comandas.repository import SqlAlchemyComandaRepository
+from app.infrastructure.persistence.dispositivos.repository import (
+    SqlAlchemyDispositivoRepository,
+)
 from app.infrastructure.persistence.estoque.repository import (
     SqlAlchemyEstoqueRepository,
     SqlAlchemyFichaTecnicaRepository,
@@ -28,6 +31,7 @@ class SqlAlchemyUnitOfWork:
         self.financeiro = SqlAlchemyFinanceiroRepository(session)
         self.bot = SqlAlchemyBotRepository(session)
         self.refresh_tokens = SqlAlchemyRefreshTokenRepository(session)
+        self.dispositivos = SqlAlchemyDispositivoRepository(session)
         self.auditoria = SqlAlchemyAuditoria(session)
 
     async def commit(self) -> None:

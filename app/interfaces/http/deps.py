@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import date
 from typing import Annotated
 
@@ -61,6 +62,14 @@ from app.application.dashboard.serie_vendas import ObterSerieVendas
 from app.application.dashboard.vendas_por_forma import ObterVendasPorForma
 from app.application.dashboard.vendas_por_hora import ObterVendasPorHora
 from app.application.dashboard.visao_geral import ObterVisaoGeral
+from app.application.dispositivos.use_cases.autenticar import AutenticarDispositivo
+from app.application.dispositivos.use_cases.pareamento import (
+    ConfirmarPareamento,
+    GerarPareamento,
+    ListarDispositivos,
+    RevogarDispositivo,
+)
+from app.application.dispositivos.use_cases.push import RemoverPush, SalvarPush
 from app.application.estoque.use_cases.ficha_tecnica import (
     DefinirFichaAdicional,
     DefinirFichaTecnica,
@@ -131,6 +140,7 @@ from app.bootstrap.container import (
     get_seguranca_webhook,
     get_status_bot,
 )
+from app.domain.dispositivos.entidades import Dispositivo
 from app.domain.exceptions import PermissaoNegada, TokenInvalido
 from app.domain.usuarios.entities import Papel, Usuario
 
@@ -142,6 +152,16 @@ async def limitar_refresh(
 ) -> None:
     """Teto por IP em /auth/refresh e /auth/logout: conta toda chamada, não só as falhas."""
     chave = f"refresh:{request.client.host if request.client else 'desconhecido'}"
+    await throttle.verificar(chave)
+    await throttle.registrar_falha(chave)
+
+
+async def limitar_pareamento(
+    request: Request, throttle: Annotated[LoginThrottle, Depends(get_refresh_throttle)]
+) -> None:
+    """Teto por IP em /dispositivos/pareamento/confirmar (rota sem login: tentativa de adivinhar
+    o código). O código tem 256 bits, então o teto é só higiene."""
+    chave = f"pareamento:{request.client.host if request.client else 'desconhecido'}"
     await throttle.verificar(chave)
     await throttle.registrar_falha(chave)
 
@@ -307,3 +327,32 @@ HojeDep = Annotated[date, Depends(get_hoje)]
 OperadorCaixaDep = Annotated[
     Usuario, Depends(require_roles(Papel.ADMIN, Papel.GERENTE, Papel.CAIXA))
 ]
+
+
+# --- dispositivos (celular pareado por QR code) ---
+GerarPareamentoDep = Annotated[GerarPareamento, Depends(caso_de_uso(GerarPareamento))]
+ConfirmarPareamentoDep = Annotated[ConfirmarPareamento, Depends(caso_de_uso(ConfirmarPareamento))]
+ListarDispositivosDep = Annotated[ListarDispositivos, Depends(caso_de_uso(ListarDispositivos))]
+RevogarDispositivoDep = Annotated[RevogarDispositivo, Depends(caso_de_uso(RevogarDispositivo))]
+SalvarPushDep = Annotated[SalvarPush, Depends(caso_de_uso(SalvarPush))]
+RemoverPushDep = Annotated[RemoverPush, Depends(caso_de_uso(RemoverPush))]
+
+
+@dataclass(frozen=True)
+class DispositivoAtual:
+    dispositivo: Dispositivo
+    dono: Usuario  # quem gerou o QR: define o que o celular pode ler
+
+
+async def get_dispositivo_atual(
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)], uow: UowDep
+) -> DispositivoAtual:
+    """Autentica pelo token do celular (não aceita o JWT do operador, e vice-versa)."""
+    if creds is None:
+        raise TokenInvalido
+    dispositivo, dono = await AutenticarDispositivo(uow).executar(creds.credentials)
+    usuario_id_var.set(dono.id)
+    return DispositivoAtual(dispositivo, dono)
+
+
+DispositivoAtualDep = Annotated[DispositivoAtual, Depends(get_dispositivo_atual)]

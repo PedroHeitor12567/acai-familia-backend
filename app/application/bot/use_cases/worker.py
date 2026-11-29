@@ -122,8 +122,13 @@ class ManutencaoPeriodica:
             try:
                 textos = await aplicar_retencao(uow, agora, self._dias)
                 tokens = await uow.refresh_tokens.remover_vencidos(agora - timedelta(days=1))
+                dispositivos = await uow.dispositivos.remover_vencidos(agora - timedelta(days=30))
                 await uow.commit()
             except Exception:
                 await uow.rollback()
                 raise
-        return {"textos_anulados": textos, "refresh_removidos": tokens}
+        return {
+            "textos_anulados": textos,
+            "refresh_removidos": tokens,
+            "dispositivos_removidos": dispositivos,
+        }

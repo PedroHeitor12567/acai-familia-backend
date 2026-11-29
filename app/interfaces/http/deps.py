@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.application.bot.ports import SegurancaWebhook
@@ -89,18 +89,20 @@ from app.application.financeiro.use_cases.lancamentos import (
     ListarLancamentos,
     ObterLancamento,
 )
+from app.application.seguranca.ports import LoginThrottle
+from app.application.shared.contexto import usuario_id_var
 from app.application.usuarios.use_cases.alterar_propria_senha import AlterarPropriaSenha
 from app.application.usuarios.use_cases.alterar_status_usuario import AlterarStatusUsuario
 from app.application.usuarios.use_cases.atualizar_usuario import AtualizarUsuario
 from app.application.usuarios.use_cases.autenticar_usuario import AutenticarUsuario
 from app.application.usuarios.use_cases.criar_usuario import CriarUsuario
+from app.application.usuarios.use_cases.encerrar_sessao import Logout, LogoutTodos
 from app.application.usuarios.use_cases.listar_usuarios import ListarUsuarios
 from app.application.usuarios.use_cases.obter_usuario import ObterUsuario
 from app.application.usuarios.use_cases.redefinir_senha import RedefinirSenha
 from app.application.usuarios.use_cases.renovar_token import RenovarToken
 from app.bootstrap.container import (
     FluxoEventos,
-    ProcessadorBot,
     TokensDep,
     UowDep,
     caso_de_uso,
@@ -116,12 +118,14 @@ from app.bootstrap.container import (
     get_iniciar_conexao,
     get_listar_mensagens,
     get_listar_usuarios,
+    get_logout,
+    get_logout_todos,
     get_obter_conexao,
     get_obter_usuario,
-    get_processador_bot,
     get_receber_mensagens,
     get_receber_mensagens_evolution,
     get_redefinir_senha,
+    get_refresh_throttle,
     get_renovar_token,
     get_seguranca_evolution,
     get_seguranca_webhook,
@@ -132,8 +136,20 @@ from app.domain.usuarios.entities import Papel, Usuario
 
 _bearer = HTTPBearer(auto_error=False)
 
+
+async def limitar_refresh(
+    request: Request, throttle: Annotated[LoginThrottle, Depends(get_refresh_throttle)]
+) -> None:
+    """Teto por IP em /auth/refresh e /auth/logout: conta toda chamada, não só as falhas."""
+    chave = f"refresh:{request.client.host if request.client else 'desconhecido'}"
+    await throttle.verificar(chave)
+    await throttle.registrar_falha(chave)
+
+
 AutenticarUsuarioDep = Annotated[AutenticarUsuario, Depends(get_autenticar_usuario)]
 RenovarTokenDep = Annotated[RenovarToken, Depends(get_renovar_token)]
+LogoutDep = Annotated[Logout, Depends(get_logout)]
+LogoutTodosDep = Annotated[LogoutTodos, Depends(get_logout_todos)]
 CriarUsuarioDep = Annotated[CriarUsuario, Depends(get_criar_usuario)]
 ListarUsuariosDep = Annotated[ListarUsuarios, Depends(get_listar_usuarios)]
 ObterUsuarioDep = Annotated[ObterUsuario, Depends(get_obter_usuario)]
@@ -225,7 +241,6 @@ CancelarLancamentoDep = Annotated[CancelarLancamento, Depends(caso_de_uso(Cancel
 # --- bot do WhatsApp ---
 SegurancaWebhookDep = Annotated[SegurancaWebhook, Depends(get_seguranca_webhook)]
 ReceberMensagensDep = Annotated[ReceberMensagens, Depends(get_receber_mensagens)]
-ProcessadorBotDep = Annotated[ProcessadorBot, Depends(get_processador_bot)]
 ListarMensagensDep = Annotated[ListarMensagens, Depends(get_listar_mensagens)]
 ObterStatusBotDep = Annotated[ObterStatusBot, Depends(get_status_bot)]
 SegurancaEvolutionDep = Annotated[SegurancaWebhook, Depends(get_seguranca_evolution)]
@@ -262,6 +277,7 @@ async def get_current_user(
     usuario = await uow.usuarios.obter_por_id(claims.usuario_id)
     if usuario is None or not usuario.ativo:
         raise TokenInvalido
+    usuario_id_var.set(usuario.id)
     return usuario
 
 

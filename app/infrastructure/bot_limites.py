@@ -1,5 +1,4 @@
-"""Limites do bot em memória (1 réplica), no mesmo espírito do limitador de login.
-Com várias réplicas, mover para Redis (Fase 6)."""
+"""Limites do bot em memória (por processo): dev, testes e fallback do Redis."""
 
 import time
 from collections import defaultdict
@@ -24,7 +23,7 @@ class LimitadorJanelaDeslizante:
         self._marcas: dict[str, list[float]] = defaultdict(list)
         self._avisados: set[str] = set()
 
-    def registrar(self, chave: str) -> Literal["ok", "aviso", "silencio"]:
+    async def registrar(self, chave: str) -> Literal["ok", "aviso", "silencio"]:
         agora = self._relogio()
         recentes = [t for t in self._marcas[chave] if t > agora - self._janela]
         self._marcas[chave] = recentes
@@ -61,21 +60,21 @@ class ContadorGeminiDiario:
         if hoje != self._dia:
             self._dia, self._usados, self._avisou = hoje, 0, False
 
-    def consumir(self) -> bool:
+    async def consumir(self) -> bool:
         self._virar_dia()
         if self._usados >= self._teto:
             return False
         self._usados += 1
         return True
 
-    def usados_hoje(self) -> int:
+    async def usados_hoje(self) -> int:
         self._virar_dia()
         return self._usados
 
     def teto(self) -> int:
         return self._teto
 
-    def marcar_aviso_teto(self) -> bool:
+    async def marcar_aviso_teto(self) -> bool:
         self._virar_dia()
         if self._avisou:
             return False

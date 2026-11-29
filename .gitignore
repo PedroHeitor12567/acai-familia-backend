@@ -9,3 +9,7 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+
+# Produção: segredos nunca vão para o repositório
+deploy/.env.prod
+.tag_atual

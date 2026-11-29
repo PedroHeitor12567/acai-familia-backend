@@ -15,7 +15,7 @@ _FILA_MAX = 100  # cliente lento perde avisos antigos em vez de travar o servido
 
 class Broadcaster:
     def __init__(self) -> None:
-        self._filas: set[asyncio.Queue[EventoAtendente]] = set()
+        self._filas: set[asyncio.Queue[EventoAtendente | None]] = set()
 
     @property
     def inscritos(self) -> int:
@@ -27,12 +27,20 @@ class Broadcaster:
                 fila.get_nowait()
             fila.put_nowait(evento)
 
-    def inscrever(self) -> asyncio.Queue[EventoAtendente]:
-        fila: asyncio.Queue[EventoAtendente] = asyncio.Queue(maxsize=_FILA_MAX)
+    def encerrar(self) -> None:
+        """Desligamento: avisa todos os streams para terminarem (senão o shutdown esperaria
+        conexões que nunca fecham)."""
+        for fila in list(self._filas):
+            if fila.full():
+                fila.get_nowait()
+            fila.put_nowait(None)
+
+    def inscrever(self) -> asyncio.Queue[EventoAtendente | None]:
+        fila: asyncio.Queue[EventoAtendente | None] = asyncio.Queue(maxsize=_FILA_MAX)
         self._filas.add(fila)
         return fila
 
-    def cancelar(self, fila: asyncio.Queue[EventoAtendente]) -> None:
+    def cancelar(self, fila: asyncio.Queue[EventoAtendente | None]) -> None:
         self._filas.discard(fila)
 
 
@@ -52,6 +60,8 @@ async def fluxo_sse(broadcaster: Broadcaster, ping_s: float = 20.0) -> AsyncIter
             except TimeoutError:
                 yield ": ping\n\n"
                 continue
+            if evento is None:  # o servidor está desligando
+                return
             yield formatar_sse(evento)
     finally:
         broadcaster.cancelar(fila)

@@ -6,6 +6,7 @@ from app.application.cardapio.ports import CardapioRepository
 from app.application.comandas.ports import ComandaRepository
 from app.application.estoque.ports import EstoqueRepository, FichaTecnicaRepository
 from app.application.financeiro.ports import FinanceiroRepository
+from app.application.seguranca.ports import RefreshTokenRepository
 from app.application.shared.ports import Auditoria
 from app.application.usuarios.ports import UsuarioRepository
 
@@ -41,6 +42,9 @@ class UnitOfWork(Protocol):
 
     @property
     def bot(self) -> BotRepository: ...
+
+    @property
+    def refresh_tokens(self) -> RefreshTokenRepository: ...
 
     @property
     def auditoria(self) -> Auditoria: ...

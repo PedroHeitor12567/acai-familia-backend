@@ -1,6 +1,8 @@
 from app.application.seguranca.ports import LoginThrottle, PasswordHasher, TokenService
+from app.application.shared import telemetria
 from app.application.unit_of_work import UnitOfWork
 from app.application.usuarios.dto import TokenPar
+from app.application.usuarios.sessao import Relogio, agora_utc, emitir_par
 from app.domain.exceptions import CredenciaisInvalidas
 
 
@@ -11,22 +13,25 @@ class AutenticarUsuario:
         hasher: PasswordHasher,
         tokens: TokenService,
         throttle: LoginThrottle,
+        relogio: Relogio = agora_utc,
     ) -> None:
         self._uow = uow
         self._hasher = hasher
         self._tokens = tokens
         self._throttle = throttle
+        self._relogio = relogio
 
     async def executar(self, email: str, senha: str, origem: str) -> TokenPar:
         email = email.lower()
         chave = f"{origem}:{email}"
-        self._throttle.verificar(chave)
+        await self._throttle.verificar(chave)
         try:
             par = await self._autenticar(email, senha)
         except CredenciaisInvalidas:
-            self._throttle.registrar_falha(chave)
+            telemetria.contar("login_falha")
+            await self._throttle.registrar_falha(chave)
             raise
-        self._throttle.zerar(chave)
+        await self._throttle.zerar(chave)
         return par
 
     async def _autenticar(self, email: str, senha: str) -> TokenPar:
@@ -36,7 +41,6 @@ class AutenticarUsuario:
             raise CredenciaisInvalidas
         if not usuario.ativo or not await self._hasher.verify(usuario.senha_hash, senha):
             raise CredenciaisInvalidas
-        return TokenPar(
-            access_token=self._tokens.criar_access(usuario.id_persistido, usuario.papel),
-            refresh_token=self._tokens.criar_refresh(usuario.id_persistido),
-        )
+        par = await emitir_par(self._uow, self._tokens, usuario, None, self._relogio())
+        await self._uow.commit()
+        return par

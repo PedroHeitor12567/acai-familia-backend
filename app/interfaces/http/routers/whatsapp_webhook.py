@@ -1,16 +1,16 @@
 """Webhook da Cloud API da Meta. Sem JWT: a autenticidade vem só do token (GET) e da assinatura
-HMAC sobre o corpo bruto (POST). Responde 200 na hora; o trabalho pesado roda depois."""
+HMAC sobre o corpo bruto (POST). Só grava a mensagem (`recebida`) e responde 200: quem processa
+é o worker (`python -m app.worker`), que lê a fila na própria tabela."""
 
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Query, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.bootstrap.container import SettingsDep
 from app.domain.exceptions import AssinaturaInvalida, PermissaoNegada
 from app.interfaces.http.deps import (
-    ProcessadorBotDep,
     ReceberMensagensDep,
     ReceberMensagensEvolutionDep,
     SegurancaEvolutionDep,
@@ -36,11 +36,9 @@ async def verificar_webhook(
 @router.post("")
 async def receber_webhook(
     request: Request,
-    tarefas: BackgroundTasks,
     settings: SettingsDep,
     seguranca: SegurancaWebhookDep,
     caso: ReceberMensagensDep,
-    processar: ProcessadorBotDep,
 ) -> JSONResponse:
     corpo = await _ler_corpo(request, settings.max_body_bytes)
     if corpo is None:
@@ -55,8 +53,7 @@ async def receber_webhook(
         payload = json.loads(corpo)
     except ValueError:
         payload = None
-    for mensagem in await caso.executar(payload):
-        tarefas.add_task(processar, mensagem.message_id)
+    await caso.executar(payload)  # só grava; o worker consome a fila
     return JSONResponse({"status": "ok"})
 
 
@@ -76,11 +73,9 @@ async def _ler_corpo(request: Request, limite: int) -> bytes | None:
 @router.post("/evolution")
 async def receber_webhook_evolution(
     request: Request,
-    tarefas: BackgroundTasks,
     settings: SettingsDep,
     seguranca: SegurancaEvolutionDep,
     caso: ReceberMensagensEvolutionDep,
-    processar: ProcessadorBotDep,
 ) -> JSONResponse:
     """Webhook do gateway de QR code. Autenticado pelo header `x-webhook-secret` (o gateway
     não assina o corpo); sem o segredo certo nada é lido nem gravado."""
@@ -96,6 +91,5 @@ async def receber_webhook_evolution(
         payload = json.loads(corpo)
     except ValueError:
         payload = None
-    for mensagem in await caso.executar(payload):
-        tarefas.add_task(processar, mensagem.message_id)
+    await caso.executar(payload)  # só grava; o worker consome a fila
     return JSONResponse({"status": "ok"})

@@ -25,6 +25,8 @@ class MensagemRegistrada:
     resposta_status: StatusResposta
     recebida_em: datetime
     processada_em: datetime | None
+    tentativas: int = 0
+    reservada_em: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,14 @@ class FiltrosMensagem:
 class EventoAtendente:
     """Aviso ao painel do atendente. É só um aviso: a fonte da verdade é o banco."""
 
-    tipo: Literal["pedido_whatsapp", "humano", "falha_gemini", "falha_envio", "teto_gemini"]
+    tipo: Literal[
+        "pedido_whatsapp",
+        "humano",
+        "falha_gemini",
+        "falha_envio",
+        "teto_gemini",
+        "falha_processamento",
+    ]
     dados: dict[str, Any]
 
 
@@ -84,20 +93,48 @@ class Notificador(Protocol):
 
 
 class LimitadorMensagens(Protocol):
-    def registrar(self, chave: str) -> Literal["ok", "aviso", "silencio"]:
+    async def registrar(self, chave: str) -> Literal["ok", "aviso", "silencio"]:
         """Conta a mensagem. `aviso` só na primeira vez acima do limite na janela."""
         ...
 
 
 class ContadorGemini(Protocol):
-    def consumir(self) -> bool:
+    async def consumir(self) -> bool:
         """Conta uma chamada do dia; False se o teto diário já foi atingido."""
         ...
 
-    def usados_hoje(self) -> int: ...
+    async def usados_hoje(self) -> int: ...
     def teto(self) -> int: ...
-    def marcar_aviso_teto(self) -> bool:
+    async def marcar_aviso_teto(self) -> bool:
         """True só na primeira vez no dia (para avisar o gestor uma única vez)."""
+        ...
+
+
+@dataclass(frozen=True)
+class EstatisticasFila:
+    pendentes: int  # mensagens `recebida` esperando o worker
+    mais_antiga_s: int | None  # idade da `recebida` mais antiga
+
+
+@dataclass(frozen=True)
+class RelatorioRecuperacao:
+    reenfileiradas: int
+    esgotadas: list[MensagemRegistrada]
+
+
+class MonitorWorker(Protocol):
+    async def pulsar(self) -> None:
+        """Heartbeat do worker (TTL curto)."""
+        ...
+
+    async def ativo(self) -> bool | None:
+        """None quando não há como saber (sem Redis)."""
+        ...
+
+
+class LockManutencao(Protocol):
+    async def adquirir(self, ttl_s: int) -> bool:
+        """True se este worker pode rodar a manutenção agora (exclusão entre workers)."""
         ...
 
 
@@ -127,6 +164,27 @@ class BotRepository(Protocol):
         resposta_status: StatusResposta | None = None,
         comanda_id: int | None = None,
     ) -> None: ...
+
+    async def reivindicar_proxima(self, agora: datetime) -> MensagemRegistrada | None:
+        """Pega a próxima `recebida` (`FOR UPDATE SKIP LOCKED`) e a passa para `processando`.
+        Só reivindica se não houver mensagem anterior do mesmo `wa_id` em `recebida` ou
+        `processando`: o estado da conversa não aguenta corrida nem mensagens fora de ordem."""
+        ...
+
+    async def obter_por_message_id(self, message_id: str) -> MensagemRegistrada | None: ...
+
+    async def devolver_a_fila(self, message_id: str) -> None:
+        """`processando` volta para `recebida` (nova tentativa)."""
+        ...
+
+    async def recuperar_travadas(
+        self, agora: datetime, timeout_s: int, max_tentativas: int
+    ) -> RelatorioRecuperacao:
+        """`processando` há mais de `timeout_s`: volta para `recebida`; sem tentativas, vira
+        `falhou` (`tentativas_esgotadas`); com comanda já criada, vira `processada`."""
+        ...
+
+    async def estatisticas_fila(self, agora: datetime) -> EstatisticasFila: ...
 
     async def registrar_resposta(
         self, message_id: str, resposta_status: StatusResposta

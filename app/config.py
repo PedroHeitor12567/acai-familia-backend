@@ -20,7 +20,32 @@ class Settings(BaseSettings):
     login_max_attempts: int = 5
     login_lockout_seconds: int = 300
     max_body_bytes: int = 1_000_000
+    # POST /auth/refresh e /auth/logout: cada chamada toca o banco, então tem teto por IP.
+    refresh_rate_limit_max: int = Field(default=30, ge=1)
+    refresh_rate_limit_janela_s: int = Field(default=60, ge=1)
     timezone: str = "America/Sao_Paulo"
+
+    # --- observabilidade e borda (Fase 6) ---
+    log_level: str = "INFO"
+    log_format: Literal["json", "texto"] = "json"
+    metrics_ativo: bool = True
+    metrics_token: SecretStr | None = None  # Bearer de GET /metrics (o proxy não o expõe)
+    trusted_proxies: list[str] = []  # IPs/CIDRs cujo X-Forwarded-For é confiável
+    allowed_hosts: list[str] = []  # TrustedHostMiddleware (obrigatório em produção)
+    git_sha: str = "dev"
+    app_version: str = "0.1.0"
+
+    # --- pool e timeouts do banco (só PostgreSQL) ---
+    db_pool_size: int = Field(default=10, ge=1)
+    db_max_overflow: int = Field(default=5, ge=0)
+    db_pool_timeout_s: float = Field(default=10.0, gt=0)
+    db_pool_recycle_s: int = Field(default=1800, ge=1)
+    db_statement_timeout_ms: int = Field(default=30_000, ge=1)
+    db_application_name: str = "acai-api"
+
+    # --- Redis (estado compartilhado entre réplicas; obrigatório em produção) ---
+    redis_url: SecretStr | None = None
+    redis_prefixo: str = "acai"
 
     # --- bot do WhatsApp (Fase 5) ---
     bot_ativo: bool = False
@@ -51,6 +76,15 @@ class Settings(BaseSettings):
     bot_gemini_max_dia: int = Field(default=2000, ge=1)
     bot_retencao_dias: int = Field(default=30, ge=1)
 
+    # --- worker durável do bot (Fase 6) ---
+    bot_worker_poll_s: float = Field(default=1.0, gt=0)
+    bot_worker_timeout_s: int = Field(default=120, ge=1)
+    bot_worker_max_tentativas: int = Field(default=3, ge=1)
+    bot_worker_shutdown_s: float = Field(default=30.0, gt=0)
+    # Dev: roda o loop como tarefa da API. Em produção, processo separado (`python -m app.worker`).
+    worker_embutido: bool = False
+    manutencao_intervalo_min: int = Field(default=60, ge=1)
+
     @field_validator("database_url")
     @classmethod
     def _driver_assincrono(cls, url: str) -> str:
@@ -78,6 +112,41 @@ class Settings(BaseSettings):
         if self.is_production and self.secret_key.startswith(_PREFIXO_SEGREDO_EXEMPLO):
             raise ValueError("SECRET_KEY de produção não pode ser o valor de .env.example")
         return self
+
+    @model_validator(mode="after")
+    def _redis_obrigatorio_em_producao(self) -> Self:
+        if self.is_production and not (self.redis_url and self.redis_url.get_secret_value()):
+            raise ValueError("REDIS_URL é obrigatória em produção")
+        return self
+
+    @model_validator(mode="after")
+    def _borda_em_producao(self) -> Self:
+        """Em produção, borda mal configurada impede a API de subir."""
+        if not self.is_production:
+            return self
+        if not self.allowed_hosts or "*" in self.allowed_hosts:
+            raise ValueError("ALLOWED_HOSTS é obrigatório em produção (sem '*')")
+        if "*" in self.trusted_proxies:
+            raise ValueError("TRUSTED_PROXIES não pode ser '*' em produção")
+        for origem in self.cors_origins:
+            host = origem.split("://", 1)[-1].split(":", 1)[0].split("/", 1)[0]
+            if origem == "*" or host in ("*", "localhost", "127.0.0.1", "[::1]"):
+                raise ValueError("CORS_ORIGINS não pode conter '*' nem localhost em produção")
+        if self.metrics_ativo and not (
+            self.metrics_token and self.metrics_token.get_secret_value()
+        ):
+            raise ValueError("METRICS_TOKEN é obrigatório em produção com METRICS_ATIVO=true")
+        return self
+
+    @property
+    def forwarded_allow_ips(self) -> str:
+        """Valor de `--forwarded-allow-ips` do uvicorn (vazio: nenhum proxy confiável)."""
+        return ",".join(self.trusted_proxies)
+
+    @property
+    def redis_chave_base(self) -> str:
+        """Prefixo de toda chave: `acai:<ambiente>:` (evita colisão em Redis compartilhado)."""
+        return f"{self.redis_prefixo}:{self.environment}:"
 
     @model_validator(mode="after")
     def _segredos_do_bot_em_producao(self) -> Self:

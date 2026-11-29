@@ -4,3 +4,11 @@
 __pycache__
 tests
 .github
+.idea
+.mypy_cache
+.pytest_cache
+.ruff_cache
+*.egg-info
+deploy
+docs
+*.md

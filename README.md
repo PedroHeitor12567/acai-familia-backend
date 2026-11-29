@@ -23,7 +23,7 @@ Novo módulo com tabelas: registrar o modelo em `infrastructure/persistence/regi
 
 ```bash
 cp .env.example .env          # edite SECRET_KEY
-docker compose up --build     # sobe Postgres + API (aplica migrations)
+docker compose up --build     # Postgres + Redis + migrate (1x) + API + worker do bot
 docker compose exec api python -m scripts.create_admin
 ```
 
@@ -35,7 +35,11 @@ uv run task db        # só o PostgreSQL
 uv run task migrate   # aplica migrations
 uv run task admin     # primeiro administrador
 uv run task run       # API em http://localhost:8000/docs
+uv run python -m app.worker   # worker do bot (ou WORKER_EMBUTIDO=true para rodar dentro da API)
 ```
+
+Sem `REDIS_URL` (só em desenvolvimento/teste) o rate limit, o teto do Gemini e o SSE usam memória
+do próprio processo. Em produção o Redis é obrigatório (veja *Produção* abaixo).
 
 Outras tarefas: `uv run task --list` (`test`, `lint`, `fmt`, `types`, `sec`, `check`, `migration "msg"`).
 
@@ -63,6 +67,13 @@ Cada teste roda numa transação com rollback no final (fixture `pg_session`). O
 PostgreSQL 16, roda `alembic upgrade head`, `alembic check` (falha se um model divergir das
 migrations) e então os testes.
 
+### Testes com Redis
+
+Os testes `@pytest.mark.redis` (Lua atômico, `INCR` do teto do Gemini, Pub/Sub, queda do Redis)
+exigem um Redis real em `TEST_REDIS_URL` (ex.: `redis://localhost:6379/0`; `docker compose up -d redis`)
+e são *skipped* sem ela. O CI sobe um Redis 7. A política de falha (Redis fora do ar) é testada
+sem Redis, apontando para uma porta fechada (`tests/unit/test_redis_politica_de_falha.py`).
+
 ### Onde colocar cada teste
 
 | Tipo | Pasta | Banco |
@@ -81,7 +92,8 @@ completa sobre o PostgreSQL. Cada fase nova deve trazer ao menos um fluxo e2e no
 ## Já incluído
 - Login com JWT (access 15 min + refresh), senha em argon2, resposta uniforme contra enumeração
 - Papéis (admin, gerente, atendente, caixa) via `require_roles`
-- Rate limit de login (em memória; usar Redis com várias réplicas)
+- Rate limit de login, do bot e teto diário do Gemini em Redis (compartilhados entre réplicas e
+  sobrevivem a reinício; com Redis fora do ar degradam conforme a tabela de *Produção*)
 - Auditoria (`audit_log`), headers de segurança, CORS por lista, limite de body, docs off em produção
 - Unit of Work, Alembic, Docker não-root, CI
 - API assíncrona de ponta a ponta: FastAPI + SQLAlchemy `AsyncSession` + `asyncpg` (PostgreSQL). Portas, repositórios,
@@ -313,11 +325,28 @@ da comanda, `produto_inativo`, `tamanho_inativo`, `adicional_inativo`, `produto_
 `baixar`, `abrir_via_whatsapp` com ator nulo). Webhook do WhatsApp: 403 `assinatura_invalida`,
 413 `corpo_grande_demais`.
 
-### Limitação conhecida: senha e refresh token
+### Sessões: refresh token com rotação (Fase 6)
 
-Enquanto a revogação de refresh token não existir (Fase 6), **trocar ou redefinir a senha não
-invalida os tokens já emitidos**: o access vale até 15 min e o refresh até 7 dias. Já **desativar o
-usuário corta o acesso na hora**, porque `ativo` é checado a cada requisição (e no refresh).
+O refresh é um JWT cujo `jti` existe na tabela `refresh_tokens` e **só vale uma vez**. Cada login abre
+uma *família*; cada `POST /auth/refresh` consome o refresh atual e emite um novo na mesma família
+(`SELECT ... FOR UPDATE` serializa duas abas com o mesmo token). **Reutilizar** um refresh já usado ou
+revogado revoga a família inteira e grava a auditoria `reuso_refresh_detectado` (sem token). Todo
+motivo de falha devolve o mesmo 401 `token_invalido`. Não há janela de tolerância: o front deve fazer
+*single-flight* do refresh.
+
+| Evento | Efeito |
+|---|---|
+| `POST /auth/logout` (`{refresh_token}`, idempotente, 204) | revoga a família do token |
+| `POST /auth/logout-todos` (autenticado, 204) | revoga todas as famílias do usuário |
+| `POST /auth/alterar-senha` | revoga todas e **devolve 200 com um par novo** (antes era 204) |
+| `POST /usuarios/{id}/redefinir-senha`, `/desativar`, `PATCH` com mudança de `papel` | revoga todas as do alvo |
+
+`/auth/refresh` e `/auth/logout` têm limite por IP (`REFRESH_RATE_LIMIT_MAX` / `_JANELA_S`, padrão
+30/min). O access token não é revogado individualmente: vale até 15 min e `ativo`/`papel` são lidos
+do banco a cada requisição.
+
+**Nota de release:** os refresh emitidos antes da Fase 6 não existem na tabela e deixam de valer;
+**todos os usuários relogam uma vez**.
 
 ## Bot do WhatsApp + Gemini (Fase 5)
 
@@ -331,8 +360,9 @@ continua no caixa.
 1. A Meta chama `POST /webhooks/whatsapp`. O backend valida `X-Hub-Signature-256` (HMAC-SHA256 do
    corpo bruto, em tempo constante), grava a mensagem (`message_id` único = idempotência) e responde
    **200 na hora**. Assinatura inválida: 403 e nada é gravado.
-2. Depois do 200, uma tarefa em segundo plano (sessão e `UnitOfWork` próprios) carrega o cardápio
-   **ativo**, chama o Gemini e valida o JSON contra o cardápio (id inexistente, inativo, sem preço,
+2. O webhook **só grava** (`recebida`) e responde 200; quem processa é o **worker** durável
+   (`python -m app.worker`, veja *Worker do bot*). Com sessão e `UnitOfWork` próprios por mensagem, ele
+   carrega o cardápio **ativo**, chama o Gemini e valida o JSON contra o cardápio (id inexistente, inativo, sem preço,
    quantidade fora de 1..99, mais de 20 itens, campo extra como `preco`/`desconto` etc.).
 3. Pedido válido: resumo + total calculados pelo backend e a pergunta de confirmação. Ambíguo: uma
    pergunta por vez. Cardápio: lista do banco. "Falar com atendente": o bot fica mudo por
@@ -421,14 +451,64 @@ python -m scripts.limpar_mensagens_bot
   `UPDATE whatsapp_mensagens SET texto = NULL WHERE wa_id = '<numero>'; DELETE FROM conversas_whatsapp WHERE wa_id = '<numero>';`
   e, se necessário, `UPDATE comandas SET cliente_nome = 'Cliente removido', cliente_contato = NULL WHERE cliente_contato = '<numero>';`.
 
-### Limitações (resolvidas na Fase 6)
+### Worker do bot (Fase 6)
 
-Rate limit, teto diário do Gemini, o broadcaster do SSE e o processamento em segundo plano
-(`BackgroundTasks`) vivem **em memória, em uma única réplica**. Rode uma só instância da API. Se o
-processo cair entre o 200 e o fim do processamento, a mensagem fica `processando`. Redis (rate limit,
-pub/sub) e fila durável entram na Fase 6.
+A tabela `whatsapp_mensagens` é a fila. O worker (`python -m app.worker`, mesma imagem da API):
+
+1. **reivindica** a próxima `recebida` com `FOR UPDATE SKIP LOCKED` (passa para `processando`,
+   `reservada_em`, `tentativas += 1`). Só pega uma mensagem se **não houver anterior do mesmo número**
+   em `recebida`/`processando`: o estado da conversa nunca corre em paralelo nem fora de ordem, e
+   números diferentes processam em paralelo (vários workers);
+2. executa o `ProcessarMensagem` (a regra do bot não mudou). Erro inesperado devolve a mensagem à
+   fila; a comanda é criada e a mensagem finalizada na **mesma transação**, e uma mensagem que já
+   tem `comanda_id` nunca é reprocessada (só a confirmação é reenviada);
+3. **recupera** mensagens `processando` há mais de `BOT_WORKER_TIMEOUT_S` (120 s): voltam à fila
+   (a cada ~30 s) e, após `BOT_WORKER_MAX_TENTATIVAS` (3), viram `falhou` (`tentativas_esgotadas`)
+   com aviso `falha_processamento` ao atendente;
+4. a cada `MANUTENCAO_INTERVALO_MIN` (60, com lock no Redis para 2 workers não rodarem juntos): retenção
+   LGPD (a mesma função de `scripts/limpar_mensagens_bot.py`) e remoção de `refresh_tokens` vencidos
+   há mais de 1 dia;
+5. `SIGTERM`: para de reivindicar, termina a mensagem em curso (até `BOT_WORKER_SHUTDOWN_S`) e sai.
+
+`GET /bot/status` ganhou `fila_pendente`, `mais_antiga_s` e `worker_ativo` (heartbeat no Redis, TTL
+30 s; `null` sem Redis). `WORKER_EMBUTIDO=true` roda o loop dentro da API (só para desenvolvimento).
+
+## Produção (Fase 6)
+
+Runbook completo em [`docs/operacao.md`](docs/operacao.md). Resumo:
+
+- **Imagem**: multi-stage, instala do `uv.lock`, usuário não-root, `GIT_SHA`/`APP_VERSION` em
+  `/health`. Três comandos: **api** (`python -m app.serve`, 1 worker uvicorn por container; escala por
+  réplica), **worker** (`python -m app.worker`) e **migrate** (`alembic upgrade head`, roda uma vez,
+  **fora** do start da API). Migrations só aditivas (expand/contract).
+- **Compose**: `deploy/docker-compose.prod.yml` (banco e Redis sem porta publicada e sem senha
+  padrão, healthchecks, limites, log com rotação, `migrate` antes de `api`/`worker`, Redis com
+  senha e `appendonly`) e `deploy/Caddyfile` (HTTPS automático, limite de body, SSE sem buffer,
+  `/metrics` bloqueado para fora).
+- **Redis** (`REDIS_URL`, obrigatório em produção; chaves `acai:<ambiente>:` sem dado pessoal em
+  claro): rate limit de login/refresh/bot, teto diário do Gemini e avisos do SSE (Pub/Sub). Com o
+  Redis fora do ar: login e limitador do bot degradam para memória local (log `ERROR`); o **teto do
+  Gemini é fail-closed** (bot passa ao atendente); SSE só na mesma réplica; `/ready` dá 503.
+- **Logs**: JSON, um por linha, com `request_id` (`X-Request-ID` aceito só se casar
+  `^[A-Za-z0-9._-]{8,64}$`), `usuario_id`, rota por **template** e **nunca** query string, token,
+  senha, e-mail, número ou texto de mensagem (filtro de redação). Exceção não tratada devolve
+  `500 {"code":"erro_interno","request_id":...}` sem stacktrace (o traceback fica no log).
+- **Saúde e métricas**: `GET /health` (liveness) e `GET /ready` (banco, Redis e `alembic_version` no
+  head; 503 com booleanos, sem detalhe). `GET /metrics` (Prometheus, Bearer `METRICS_TOKEN`):
+  `http_requests_total`, `http_request_duration_seconds`, `bot_*`, `gemini_*`, `whatsapp_envios_total`,
+  `login_falhas_total`, `refresh_reuso_total`, `sse_inscritos`, `redis_falhas_total`.
+- **Borda**: `TRUSTED_PROXIES` (uvicorn `--proxy-headers`; `*` recusado), `ALLOWED_HOSTS`, CORS sem `*`
+  nem localhost, limite de body **em stream** em todas as rotas (413), `Content-Security-Policy`,
+  `Permissions-Policy`, `Cache-Control: no-store` em `/auth/*`, pool do banco e `statement_timeout`.
+  Em produção a API **não sobe** sem `REDIS_URL`, `ALLOWED_HOSTS`, `METRICS_TOKEN`, CORS válido,
+  `TRUSTED_PROXIES` sem `*` e `SECRET_KEY` real.
+- **Backup**: `deploy/backup.sh` (`pg_dump -Fc`, criptografado com `age` antes de sair, 7 diários + 4
+  semanais em bucket S3-compatível) e `deploy/restore.sh`; o CI testa dump → restore → `alembic check`.
+- **CI/CD**: `ci.yml` (PostgreSQL + Redis, `pytest` com os marcadores `postgres` e `redis`, downgrade
+  `0012 → 0010 → head`, backup/restore, build da imagem, `trivy`, validação do compose e do
+  Caddyfile) e `deploy.yml` (manual ou tag `v*`, GHCR, SSH, `migrate`, espera `/ready`, *smoke test*,
+  **rollback automático** se o `/ready` não ficar verde; segredos no Environment `production`).
 
 ## Próximos passos
 1. Múltiplos caixas/terminais simultâneos
-2. Revogação de refresh token (jti em banco/Redis)
-3. Estorno, reabertura e cancelamento de comanda fechada (exigem devolver estoque e pagamento)
+2. Estorno, reabertura e cancelamento de comanda fechada (exigem devolver estoque e pagamento)

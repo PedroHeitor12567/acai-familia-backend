@@ -11,7 +11,8 @@ from app.application.usuarios.use_cases.atualizar_usuario import AtualizarUsuari
 from app.application.usuarios.use_cases.listar_usuarios import ListarUsuarios
 from app.application.usuarios.use_cases.obter_usuario import ObterUsuario
 from app.application.usuarios.use_cases.redefinir_senha import RedefinirSenha
-from app.bootstrap.container import build_uow, get_hasher
+from app.bootstrap.container import build_token_service, build_uow, get_hasher
+from app.config import get_settings
 from app.domain.exceptions import (
     EmailJaCadastrado,
     MuitasTentativas,
@@ -221,7 +222,10 @@ def _alterar_senha(
     s: AsyncSession, throttle: InMemoryLoginThrottle | None = None
 ) -> AlterarPropriaSenha:
     return AlterarPropriaSenha(
-        build_uow(s), get_hasher(), throttle or InMemoryLoginThrottle(5, 300)
+        build_uow(s),
+        get_hasher(),
+        throttle or InMemoryLoginThrottle(5, 300),
+        build_token_service(get_settings()),
     )
 
 

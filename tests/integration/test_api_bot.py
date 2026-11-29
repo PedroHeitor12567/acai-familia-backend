@@ -69,7 +69,24 @@ async def test_status_do_bot(bot_ctx: BotCtx, auth_headers: AuthHeaders) -> None
         "falhas_24h": 0,
         "chamadas_gemini_hoje": 2,
         "teto_gemini_dia": 2000,
+        "fila_pendente": 0,
+        "mais_antiga_s": None,
+        "worker_ativo": None,  # sem Redis não há heartbeat
     }
+
+
+async def test_status_mostra_a_fila_pendente(bot_ctx: BotCtx, auth_headers: AuthHeaders) -> None:
+    headers = await auth_headers("g@acai.com", Papel.GERENTE)
+    await bot_ctx.post(payload_texto("oi", message_id="wamid.1"), processar=False)
+    await bot_ctx.post(
+        payload_texto("oi", message_id="wamid.2", wa_id="5521999998888"), processar=False
+    )
+    corpo = (await bot_ctx.client.get("/bot/status", headers=headers)).json()
+    assert corpo["fila_pendente"] == 2
+    assert isinstance(corpo["mais_antiga_s"], int) and corpo["mais_antiga_s"] >= 0
+    await bot_ctx.processar()
+    corpo = (await bot_ctx.client.get("/bot/status", headers=headers)).json()
+    assert corpo["fila_pendente"] == 0 and corpo["mais_antiga_s"] is None
 
 
 async def test_comanda_do_bot_aparece_na_listagem_e_o_caixa_fecha_normalmente(

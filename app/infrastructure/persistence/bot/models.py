@@ -10,6 +10,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -42,12 +43,20 @@ class WhatsappMensagemModel(Base):
     resposta_status: Mapped[str] = mapped_column(String(12), default="nao_enviada")
     recebida_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=agora)
     processada_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    tentativas: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    reservada_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 Index(
     "ix_whatsapp_mensagens_status_recebida_em",
     WhatsappMensagemModel.status,
     WhatsappMensagemModel.recebida_em,
+)
+Index(
+    "ix_whatsapp_mensagens_fila",
+    WhatsappMensagemModel.recebida_em,
+    postgresql_where=text("status = 'recebida'"),
+    sqlite_where=text("status = 'recebida'"),
 )
 Index(
     "ix_whatsapp_mensagens_wa_id_recebida_em",

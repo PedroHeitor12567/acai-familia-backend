@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any
 
 import httpx
@@ -6,6 +7,7 @@ import httpx
 from app.domain.bot.entidades import CardapioAtivo
 from app.domain.bot.erros import InterpretadorIndisponivel
 from app.infrastructure.gemini.prompt import INSTRUCOES, esquema_resposta, montar_conteudo
+from app.infrastructure.observabilidade.metricas import GEMINI_LATENCIA
 
 _BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -39,7 +41,11 @@ class GeminiInterpretador:
                 "responseSchema": esquema_resposta(),
             },
         }
-        resposta = await self._chamar(corpo)
+        inicio = time.perf_counter()
+        try:
+            resposta = await self._chamar(corpo)
+        finally:
+            GEMINI_LATENCIA.observe(time.perf_counter() - inicio)
         try:
             candidato = resposta["candidates"][0]
             conteudo = candidato["content"]["parts"][0]["text"]

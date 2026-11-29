@@ -1,29 +1,22 @@
 from collections.abc import Sequence
-from dataclasses import dataclass
 
+from app.application.comandas.montagem import AdicionalPedido, montar_item
 from app.application.shared.permissoes import exigir_operador_comanda
 from app.application.unit_of_work import UnitOfWork
-from app.domain.comandas.entities import AdicionalItem, Comanda, ItemComanda
+from app.domain.comandas.entities import Comanda, ItemComanda
 from app.domain.comandas.regras import (
     exigir_aberta,
     validar_observacao,
     validar_quantidade_item,
 )
 from app.domain.exceptions import (
-    AdicionalNaoEncontrado,
     ComandaNaoEncontrada,
     ItemComandaInvalido,
     ItemComandaNaoEncontrado,
-    ProdutoNaoEncontrado,
-    TamanhoNaoEncontrado,
 )
 from app.domain.usuarios.entities import Usuario
 
-
-@dataclass(frozen=True)
-class AdicionalPedido:
-    adicional_id: int
-    quantidade: int = 1
+__all__ = ["AdicionalPedido", "AdicionarItem", "AtualizarItem", "RemoverItem"]
 
 
 async def _travar_comanda_aberta(uow: UnitOfWork, comanda_id: int) -> Comanda:
@@ -109,42 +102,8 @@ class AdicionarItem:
         adicionais: Sequence[AdicionalPedido],
         observacao: str | None,
     ) -> ItemComanda:
-        cardapio = self._uow.cardapio
-        produto = await cardapio.obter_produto(produto_id)
-        if produto is None:
-            raise ProdutoNaoEncontrado
-        tamanho = await cardapio.obter_tamanho(tamanho_id)
-        if tamanho is None:
-            raise TamanhoNaoEncontrado
-        if not produto.ativo:
-            raise ItemComandaInvalido("produto_inativo")
-        if not tamanho.ativo:
-            raise ItemComandaInvalido("tamanho_inativo")
-        preco = await cardapio.obter_preco(produto_id, tamanho_id)
-        if preco is None:
-            raise ItemComandaInvalido("produto_sem_preco")
-
-        congelados: list[AdicionalItem] = []
-        for pedido in adicionais:
-            adicional = await cardapio.obter_adicional(pedido.adicional_id)
-            if adicional is None:
-                raise AdicionalNaoEncontrado
-            if not adicional.ativo:
-                raise ItemComandaInvalido("adicional_inativo")
-            congelados.append(
-                AdicionalItem(
-                    adicional.id_persistido, adicional.nome, adicional.preco, pedido.quantidade
-                )
-            )
-        return ItemComanda(
-            produto_id=produto_id,
-            tamanho_id=tamanho_id,
-            nome_produto=produto.nome,
-            nome_tamanho=tamanho.nome,
-            preco_unitario=preco.preco,
-            quantidade=quantidade,
-            observacao=observacao,
-            adicionais=congelados,
+        return await montar_item(
+            self._uow.cardapio, produto_id, tamanho_id, quantidade, adicionais, observacao
         )
 
 

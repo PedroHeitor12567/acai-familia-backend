@@ -310,7 +310,8 @@ da comanda, `produto_inativo`, `tamanho_inativo`, `adicional_inativo`, `produto_
 `periodo_invalido` (com `motivo`). Toda escrita é auditada
 (`criar`, `atualizar`, `ativar`/`desativar`, `definir_preco`, `movimentar`, `definir_ficha`, `abrir`,
 `adicionar_item`, `atualizar_item`, `remover_item`, `fechar`, `cancelar`, `sangria`, `suprimento`,
-`baixar`).
+`baixar`, `abrir_via_whatsapp` com ator nulo). Webhook do WhatsApp: 403 `assinatura_invalida`,
+413 `corpo_grande_demais`.
 
 ### Limitação conhecida: senha e refresh token
 
@@ -318,9 +319,116 @@ Enquanto a revogação de refresh token não existir (Fase 6), **trocar ou redef
 invalida os tokens já emitidos**: o access vale até 15 min e o refresh até 7 dias. Já **desativar o
 usuário corta o acesso na hora**, porque `ativo` é checado a cada requisição (e no refresh).
 
+## Bot do WhatsApp + Gemini (Fase 5)
+
+O cliente manda o pedido pelo WhatsApp; o **Gemini só interpreta o texto** e devolve um JSON com ids.
+Quem valida, calcula e grava é o backend: preço, nome e total vêm **sempre do banco**, e a comanda só
+nasce depois que o cliente confirma o resumo. O pedido é para **retirada no balcão** e o pagamento
+continua no caixa.
+
+### Fluxo
+
+1. A Meta chama `POST /webhooks/whatsapp`. O backend valida `X-Hub-Signature-256` (HMAC-SHA256 do
+   corpo bruto, em tempo constante), grava a mensagem (`message_id` único = idempotência) e responde
+   **200 na hora**. Assinatura inválida: 403 e nada é gravado.
+2. Depois do 200, uma tarefa em segundo plano (sessão e `UnitOfWork` próprios) carrega o cardápio
+   **ativo**, chama o Gemini e valida o JSON contra o cardápio (id inexistente, inativo, sem preço,
+   quantidade fora de 1..99, mais de 20 itens, campo extra como `preco`/`desconto` etc.).
+3. Pedido válido: resumo + total calculados pelo backend e a pergunta de confirmação. Ambíguo: uma
+   pergunta por vez. Cardápio: lista do banco. "Falar com atendente": o bot fica mudo por
+   `BOT_HANDOFF_TTL_MIN` e o atendente é avisado.
+4. "Sim" sobre um rascunho **vigente** (`BOT_RASCUNHO_TTL_MIN`): numa única transação nasce a comanda
+   (`origem = whatsapp`, `aberta_por_id = NULL`, `cliente_contato = wa_id`, itens com preço e nome
+   congelados) e a auditoria `abrir_via_whatsapp` (`usuario_id` nulo). Se o preço mudou entre o
+   resumo e a confirmação, o bot mostra o novo total e pede nova confirmação.
+5. O atendente é avisado por SSE (`GET /eventos/pedidos`, `Authorization: Bearer`). É só um aviso: a
+   verdade é `GET /comandas?origem=whatsapp&status=aberta`. O estoque só baixa no fechamento, no caixa.
+
+Falhas: Gemini fora do ar ou JSON fora do contrato → resposta fixa, conversa vai para `humano` e o
+atendente é avisado. Falha ao enviar a resposta → a comanda **não** é desfeita (`resposta_status =
+falhou`, uma nova tentativa, atendente avisado). Erro de banco → rollback total.
+
+### Variáveis de ambiente
+
+| Variável | Para quê |
+|---|---|
+| `BOT_ATIVO` | `false` (padrão): o webhook grava e responde 200, mas não processa nem responde |
+| `WHATSAPP_VERIFY_TOKEN` | string sua; é a mesma cadastrada no painel da Meta (handshake do GET) |
+| `WHATSAPP_APP_SECRET` | App Secret do app Meta (valida a assinatura) |
+| `WHATSAPP_ACCESS_TOKEN` | token **permanente** de um usuário de sistema (o temporário expira em 24 h) |
+| `WHATSAPP_PHONE_NUMBER_ID` | id do número remetente |
+| `WHATSAPP_GRAPH_VERSION` | versão da Graph API (padrão `v21.0`) |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_TIMEOUT_S` | chave, modelo (configurável, não fixo no código) e timeout (10 s) |
+| `BOT_RASCUNHO_TTL_MIN` / `BOT_HANDOFF_TTL_MIN` | 30 / 60 min |
+| `BOT_MAX_ITENS` / `BOT_MAX_COMANDAS_ABERTAS` | 20 itens por pedido / 3 comandas abertas por número |
+| `BOT_RATE_LIMIT_MSGS` / `BOT_RATE_LIMIT_JANELA_S` | 15 mensagens por 600 s por número |
+| `BOT_GEMINI_MAX_DIA` | teto diário de chamadas ao Gemini (2000); ao estourar, o bot vai para `humano` e avisa o gestor |
+| `BOT_RETENCAO_DIAS` | dias de retenção do texto das mensagens (30) |
+
+Segredos são `SecretStr`, sem valor padrão. **Em produção com `BOT_ATIVO=true`, faltar qualquer
+segredo ou usar o placeholder do `.env.example` impede a API de subir.**
+
+### Configurando na Meta (uma vez)
+
+1. Em developers.facebook.com, crie um app e adicione o produto **WhatsApp**. Anote o
+   *Phone number ID* e o *App Secret*; gere um token permanente com um usuário de sistema.
+2. Suba a API com `BOT_ATIVO=false` e exponha-a em **HTTPS público** (em desenvolvimento, `ngrok` ou
+   `cloudflared tunnel`).
+3. No painel do WhatsApp → *Configuration* → *Webhook*: URL `https://<seu-host>/webhooks/whatsapp` e o
+   mesmo `WHATSAPP_VERIFY_TOKEN`. Assine o campo **`messages`**.
+4. Com o número de teste da Meta, cadastre seu celular como destinatário, mude `BOT_ATIVO=true`,
+   reinicie e mande "quero um açaí" para o número do app.
+5. Acompanhe em `GET /bot/mensagens` e `GET /bot/status` (admin e gerente).
+
+### Conexão por QR code (Evolution) — opcional
+
+Alternativa à API oficial: o dono escaneia um QR code e o número dele passa a alimentar o bot, como
+no WhatsApp Web. Ligue com `WHATSAPP_PROVIDER=evolution` e suba o gateway:
+`docker compose --profile qrcode up -d`.
+
+> **Risco:** é um cliente **não oficial** (simula o WhatsApp Web). Viola os termos do WhatsApp e o
+> **número pode ser banido**. Prefira um número só para pedidos. O gateway enxerga **todas** as
+> conversas do número; use `BOT_NUMEROS_PERMITIDOS` se for o número pessoal do dono. O bot ignora
+> grupos, status, canais, reações e o que o próprio dono digita (`fromMe`).
+
+Como conectar (admin/gerente): `POST /bot/conexao` devolve `{status, qrcode, numero}`. Mostre
+`qrcode` (data URI PNG) em um `<img>` e repita a chamada a cada ~20 s (o QR expira) até
+`status = conectado`; `GET /bot/conexao` consulta o estado e `DELETE /bot/conexao` desconecta. O dono
+escaneia em *WhatsApp → Aparelhos conectados → Conectar um aparelho*. O gateway chama
+`POST /webhooks/whatsapp/evolution` com o header `x-webhook-secret` (`EVOLUTION_WEBHOOK_SECRET`);
+sem o segredo certo, 403 e nada é gravado. Com o provedor oficial, essas rotas respondem 409
+`conexao_nao_suportada`.
+
+**Não foi validado contra um Evolution real** (os testes usam um servidor simulado). O formato dos
+eventos e das rotas varia entre versões do gateway; o primeiro QR real é o teste de verdade. Se algo
+divergir, os pontos a ajustar estão só em `app/infrastructure/whatsapp/evolution.py`.
+
+### Gestão e privacidade (LGPD)
+
+- `GET /bot/mensagens` e `/bot/status` (admin/gerente): o número sai **mascarado**
+  (`+55 •• •••••-1234`) e o texto da mensagem não é exposto. O número completo só existe em
+  `comandas.cliente_contato`, visível a quem opera comandas.
+- Logs: sem segredo e sem texto de mensagem; o número aparece mascarado.
+- O texto das mensagens é guardado por `BOT_RETENCAO_DIAS`. Agende diariamente:
+
+```bash
+python -m scripts.limpar_mensagens_bot
+```
+
+  Ele anula `texto` das mensagens vencidas e mantém `message_id`/status (idempotência e auditoria).
+- **Pedido de apagamento pelo cliente (manual):** apague o texto e a conversa do número, e anonimize
+  a comanda se o cliente pedir:
+  `UPDATE whatsapp_mensagens SET texto = NULL WHERE wa_id = '<numero>'; DELETE FROM conversas_whatsapp WHERE wa_id = '<numero>';`
+  e, se necessário, `UPDATE comandas SET cliente_nome = 'Cliente removido', cliente_contato = NULL WHERE cliente_contato = '<numero>';`.
+
+### Limitações (resolvidas na Fase 6)
+
+Rate limit, teto diário do Gemini, o broadcaster do SSE e o processamento em segundo plano
+(`BackgroundTasks`) vivem **em memória, em uma única réplica**. Rode uma só instância da API. Se o
+processo cair entre o 200 e o fim do processamento, a mensagem fica `processando`. Redis (rate limit,
+pub/sub) e fila durável entram na Fase 6.
+
 ## Próximos passos
 1. Múltiplos caixas/terminais simultâneos
-2. Bot WhatsApp + Gemini atrás de portas em `application/ports/` — validar assinatura do webhook,
-   idempotência pelo ID da mensagem, LLM só devolve JSON validado contra cardápio/preços reais
-3. Revogação de refresh token (jti em banco/Redis)
-4. Estorno, reabertura e cancelamento de comanda fechada (exigem devolver estoque e pagamento)
+2. Revogação de refresh token (jti em banco/Redis)
+3. Estorno, reabertura e cancelamento de comanda fechada (exigem devolver estoque e pagamento)

@@ -5,14 +5,17 @@ from app.interfaces.http.errors import register_error_handlers
 from app.interfaces.http.middleware import register_middleware
 from app.interfaces.http.routers import (
     auth,
+    bot,
     caixa,
     cardapio,
     comandas,
     dashboard,
     estoque,
+    eventos,
     financeiro,
     health,
     usuarios,
+    whatsapp_webhook,
 )
 
 
@@ -36,6 +39,9 @@ def create_app() -> FastAPI:
         caixa.router,
         financeiro.router,
         dashboard.router,
+        bot.router,
+        eventos.router,
+        whatsapp_webhook.router,
     ):
         app.include_router(router)
     return app

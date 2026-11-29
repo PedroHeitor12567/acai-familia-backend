@@ -175,3 +175,15 @@ class PeriodoInvalido(DomainError):
     def __init__(self, motivo: str) -> None:
         super().__init__(motivo)
         self.motivo = motivo
+
+
+class AssinaturaInvalida(DomainError):
+    """Webhook sem a assinatura HMAC válida (nada é processado nem gravado)."""
+
+
+class ConexaoNaoSuportada(DomainError):
+    """A conexão por QR code só existe com `WHATSAPP_PROVIDER=evolution`."""
+
+
+class GatewayIndisponivel(DomainError):
+    """O gateway do WhatsApp (Evolution) não respondeu ou recusou a chamada."""

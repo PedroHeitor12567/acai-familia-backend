@@ -1,10 +1,16 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import ColumnElement, func, select, update
+from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.application.bot.ports import FiltrosMensagem, MensagemRegistrada
+from app.application.bot.ports import (
+    EstatisticasFila,
+    FiltrosMensagem,
+    MensagemRegistrada,
+    RelatorioRecuperacao,
+)
 from app.domain.bot.entidades import (
     Conversa,
     EstadoConversa,
@@ -42,6 +48,8 @@ def _registrada(m: WhatsappMensagemModel) -> MensagemRegistrada:
         resposta_status=StatusResposta(m.resposta_status),
         recebida_em=_utc(m.recebida_em) or m.recebida_em,
         processada_em=_utc(m.processada_em),
+        tentativas=m.tentativas or 0,
+        reservada_em=_utc(m.reservada_em),
     )
 
 
@@ -101,6 +109,105 @@ class SqlAlchemyBotRepository:
         if resultado.rowcount != 1:  # type: ignore[attr-defined]
             return None
         return _registrada(await self._modelo(message_id))
+
+    async def reivindicar_proxima(self, agora: datetime) -> MensagemRegistrada | None:
+        m = aliased(WhatsappMensagemModel, name="m")
+        anterior = aliased(WhatsappMensagemModel, name="anterior")
+        # Só a mais antiga de cada número pode ser pega: com duas réplicas, a seguinte nunca
+        # passa na frente (a anterior ainda está `recebida`, travada por outro worker, ou
+        # `processando`).
+        ha_anterior = (
+            select(anterior.id)
+            .where(
+                anterior.wa_id == m.wa_id,
+                anterior.id < m.id,
+                anterior.status.in_(
+                    (str(StatusMensagem.RECEBIDA), str(StatusMensagem.PROCESSANDO))
+                ),
+            )
+            .exists()
+        )
+        escolhida = await self._s.scalar(
+            select(m)
+            .where(m.status == str(StatusMensagem.RECEBIDA), ~ha_anterior)
+            .order_by(m.recebida_em, m.id)
+            .limit(1)
+            .with_for_update(skip_locked=True, of=m)
+            .execution_options(populate_existing=True)
+        )
+        if escolhida is None:
+            return None
+        escolhida.status = str(StatusMensagem.PROCESSANDO)
+        escolhida.reservada_em = agora
+        escolhida.tentativas = (escolhida.tentativas or 0) + 1
+        await self._s.flush()
+        return _registrada(escolhida)
+
+    async def obter_por_message_id(self, message_id: str) -> MensagemRegistrada | None:
+        m = await self._s.scalar(
+            select(WhatsappMensagemModel)
+            .where(WhatsappMensagemModel.message_id == message_id)
+            .execution_options(populate_existing=True)
+        )
+        return _registrada(m) if m else None
+
+    async def devolver_a_fila(self, message_id: str) -> None:
+        await self._s.execute(
+            update(WhatsappMensagemModel)
+            .where(
+                WhatsappMensagemModel.message_id == message_id,
+                WhatsappMensagemModel.status == str(StatusMensagem.PROCESSANDO),
+            )
+            .values(status=str(StatusMensagem.RECEBIDA), reservada_em=None)
+        )
+
+    async def recuperar_travadas(
+        self, agora: datetime, timeout_s: int, max_tentativas: int
+    ) -> RelatorioRecuperacao:
+        limite = agora - timedelta(seconds=timeout_s)
+        travadas = await self._s.scalars(
+            select(WhatsappMensagemModel)
+            .where(
+                WhatsappMensagemModel.status == str(StatusMensagem.PROCESSANDO),
+                or_(
+                    WhatsappMensagemModel.reservada_em < limite,
+                    WhatsappMensagemModel.reservada_em.is_(None),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        reenfileiradas = 0
+        esgotadas: list[MensagemRegistrada] = []
+        for m in travadas.all():
+            if m.comanda_id is not None:
+                # A comanda já existe: nunca reprocessar (duplicaria o pedido).
+                m.status = str(StatusMensagem.PROCESSADA)
+                m.processada_em = agora
+            elif (m.tentativas or 0) >= max_tentativas:
+                m.status = str(StatusMensagem.FALHOU)
+                m.erro = "tentativas_esgotadas"
+                m.processada_em = agora
+                esgotadas.append(_registrada(m))
+            else:
+                m.status = str(StatusMensagem.RECEBIDA)
+                m.reservada_em = None
+                reenfileiradas += 1
+        await self._s.flush()
+        return RelatorioRecuperacao(reenfileiradas, esgotadas)
+
+    async def estatisticas_fila(self, agora: datetime) -> EstatisticasFila:
+        recebida = WhatsappMensagemModel.status == str(StatusMensagem.RECEBIDA)
+        pendentes = await self._s.scalar(
+            select(func.count()).select_from(WhatsappMensagemModel).where(recebida)
+        )
+        mais_antiga = _utc(
+            await self._s.scalar(
+                select(func.min(WhatsappMensagemModel.recebida_em)).where(recebida)
+            )
+        )
+        idade = int((agora - mais_antiga).total_seconds()) if mais_antiga else None
+        return EstatisticasFila(pendentes or 0, max(idade, 0) if idade is not None else None)
 
     async def _modelo(self, message_id: str) -> WhatsappMensagemModel:
         m = await self._s.scalar(

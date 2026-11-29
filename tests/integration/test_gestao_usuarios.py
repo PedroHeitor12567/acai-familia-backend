@@ -256,7 +256,7 @@ async def test_alterar_propria_senha(
     ok = await client.post(
         "/auth/alterar-senha", json={"senha_atual": SENHA, "nova_senha": NOVA_SENHA}, headers=h
     )
-    assert ok.status_code == 204
+    assert ok.status_code == 200 and ok.json()["refresh_token"]
 
     nova = await client.post("/auth/login", json={"email": "caixa@acai.com", "senha": NOVA_SENHA})
     antiga = await client.post("/auth/login", json={"email": "caixa@acai.com", "senha": SENHA})
@@ -349,9 +349,11 @@ async def test_auditoria_registra_acoes_e_nao_contem_senha_nem_hash(
     assert [a.acao for a in logs] == [
         "atualizar",
         "desativar",
+        "revogar_sessoes",
         "reativar",
         "redefinir_senha",
         "alterar_senha",
+        "revogar_sessoes",
     ]
     assert logs[0].detalhes == {"nome": {"antes": "Teste", "depois": "Outro Nome"}}
     for log in logs:

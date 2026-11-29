@@ -1,6 +1,8 @@
 from app.application.seguranca.ports import PasswordHasher
 from app.application.unit_of_work import UnitOfWork
+from app.application.usuarios.use_cases.encerrar_sessao import revogar_sessoes
 from app.domain.exceptions import PermissaoNegada, UsuarioNaoEncontrado
+from app.domain.seguranca.refresh import MotivoRevogacao
 from app.domain.usuarios.entities import Papel, Usuario
 
 
@@ -25,5 +27,8 @@ class RedefinirSenha:
             "usuario",
             str(usuario_id),
             {"campos": ["senha"]},
+        )
+        await revogar_sessoes(
+            self._uow, usuario_id, MotivoRevogacao.SENHA_REDEFINIDA, ator.id_persistido
         )
         await self._uow.commit()

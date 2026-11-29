@@ -53,6 +53,9 @@ class StatusBotOut(BaseModel):
     falhas_24h: int
     chamadas_gemini_hoje: int
     teto_gemini_dia: int
+    fila_pendente: int
+    mais_antiga_s: int | None
+    worker_ativo: bool | None
 
     @classmethod
     def de_entidade(cls, s: StatusBot) -> "StatusBotOut":
@@ -62,6 +65,9 @@ class StatusBotOut(BaseModel):
             falhas_24h=s.falhas_24h,
             chamadas_gemini_hoje=s.chamadas_gemini_hoje,
             teto_gemini_dia=s.teto_gemini_dia,
+            fila_pendente=s.fila_pendente,
+            mais_antiga_s=s.mais_antiga_s,
+            worker_ativo=s.worker_ativo,
         )
 
 

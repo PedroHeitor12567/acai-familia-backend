@@ -19,6 +19,8 @@ dependencies = [
   "email-validator>=2.2",
   "tzdata>=2026.6",
   "httpx>=0.27",
+  "redis>=5.0",
+  "prometheus-client>=0.20",
 ]
 
 [project.optional-dependencies]
@@ -55,7 +57,10 @@ plugins = ["pydantic.mypy"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-markers = ["postgres: exige PostgreSQL (TEST_DATABASE_URL)"]
+markers = [
+  "postgres: exige PostgreSQL (TEST_DATABASE_URL)",
+  "redis: exige Redis real (TEST_REDIS_URL)",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

@@ -21,6 +21,7 @@ from app.application.bot.ports import (
     Notificador,
 )
 from app.application.comandas.montagem import AdicionalPedido, montar_item
+from app.application.shared import telemetria
 from app.application.unit_of_work import UnitOfWork
 from app.domain.bot import textos
 from app.domain.bot.entidades import (
@@ -73,27 +74,39 @@ class ProcessarMensagem:
         self._cfg = config
         self._agora = agora
 
-    async def executar(self, message_id: str) -> None:
-        """Nunca levanta: qualquer erro inesperado vira mensagem `falhou` sem dado do cliente."""
+    async def executar(self, message_id: str, reservada: MensagemRegistrada | None = None) -> None:
+        """Nunca levanta: qualquer erro inesperado vira mensagem `falhou` sem dado do cliente.
+
+        `reservada` é a mensagem que o worker já reivindicou (`processando`); sem ela, o caso
+        de uso reserva a mensagem por conta própria.
+        """
         try:
-            await self._processar(message_id)
+            await self._processar(message_id, reservada)
         except Exception as erro:
             _log.error("bot: erro inesperado no processamento (%s)", type(erro).__name__)
-            await self._registrar_falha_inesperada(message_id)
+            await self._tratar_falha_inesperada(message_id)
 
     # --- núcleo --------------------------------------------------------------------------
 
-    async def _processar(self, message_id: str) -> None:
+    async def _processar(self, message_id: str, reservada: MensagemRegistrada | None) -> None:
         bot = self._uow.bot
-        msg = await bot.reservar(message_id)
-        await self._uow.commit()
+        msg = reservada
+        if msg is None:
+            msg = await bot.reservar(message_id)
+            await self._uow.commit()
         if msg is None:
             return  # outro processamento já pegou (ou já foi tratada)
 
         agora = self._agora()
         wa_id = msg.wa_id
 
-        limite = self._limitador.registrar(wa_id)
+        if msg.comanda_id is not None:
+            # Já virou comanda numa tentativa anterior: nunca criar de novo. Só fecha a
+            # mensagem e reenvia a confirmação (a resposta pode ser repetida; a comanda, não).
+            await self._concluir_ja_criada(msg)
+            return
+
+        limite = await self._limitador.registrar(wa_id)
         if limite == "silencio":
             await self._encerrar(msg, StatusMensagem.IGNORADA)
             return
@@ -124,9 +137,9 @@ class ProcessarMensagem:
             expirou = True
             self._limpar_rascunho(conversa)
 
-        if not self._contador.consumir():
+        if not await self._contador.consumir():
             eventos = [EventoAtendente("humano", self._dados_handoff(wa_id, "teto_gemini"))]
-            if self._contador.marcar_aviso_teto():
+            if await self._contador.marcar_aviso_teto():
                 eventos.append(EventoAtendente("teto_gemini", {"teto": self._contador.teto()}))
             await self._passar_para_humano(conversa, agora)
             await self._encerrar(msg, StatusMensagem.PROCESSADA, [textos.INSTABILIDADE], eventos)
@@ -144,9 +157,16 @@ class ProcessarMensagem:
             return
 
         try:
-            bruto = await self._interpretador.interpretar(texto, cardapio)
+            try:
+                bruto = await self._interpretador.interpretar(texto, cardapio)
+            except InterpretadorIndisponivel:
+                telemetria.contar("gemini_chamada", resultado="indisponivel")
+                raise
             resultado = validar_interpretacao(bruto, cardapio, self._cfg.max_itens)
+            telemetria.contar("gemini_chamada", resultado="ok")
         except (InterpretadorIndisponivel, InterpretacaoInvalida) as erro:
+            if isinstance(erro, InterpretacaoInvalida):
+                telemetria.contar("gemini_chamada", resultado="invalida")
             await self._passar_para_humano(conversa, agora)
             await self._encerrar(
                 msg,
@@ -273,9 +293,12 @@ class ProcessarMensagem:
                 msg.message_id, StatusMensagem.PROCESSADA, agora, comanda_id=comanda.id
             )
             await self._uow.commit()
+            telemetria.contar("bot_mensagem", status=str(StatusMensagem.PROCESSADA))
         except Exception as erro:
             await self._uow.rollback()  # nenhuma comanda parcial
             _log.error("bot: falha ao criar a comanda (%s)", type(erro).__name__)
+            if self._cfg.repetir_falhas:
+                raise  # o worker devolve a mensagem à fila (nova tentativa)
             await self._encerrar(
                 msg, StatusMensagem.FALHOU, [textos.ERRO_TENTAR_DE_NOVO], erro="erro_criar_comanda"
             )
@@ -348,6 +371,7 @@ class ProcessarMensagem:
         """Grava tudo o que foi alterado num único commit e **só depois** avisa e responde."""
         await self._uow.bot.finalizar(msg.message_id, status, self._agora(), erro=erro)
         await self._uow.commit()
+        telemetria.contar("bot_mensagem", status=str(status))
         await self._publicar(eventos or [])
         await self._responder(msg, respostas or [])
 
@@ -368,8 +392,10 @@ class ProcessarMensagem:
             for tentativa in (1, 2):
                 try:
                     await self._mensageiro.enviar_texto(wa_id, texto)
+                    telemetria.contar("whatsapp_envio", resultado="ok")
                     break
                 except EnvioFalhou:
+                    telemetria.contar("whatsapp_envio", resultado="falha")
                     if tentativa == 2:
                         return StatusResposta.FALHOU
         return StatusResposta.ENVIADA
@@ -381,13 +407,40 @@ class ProcessarMensagem:
             except Exception as erro:  # o aviso nunca derruba o fluxo: o banco é a verdade
                 _log.warning("bot: falha ao avisar o atendente (%s)", type(erro).__name__)
 
-    async def _registrar_falha_inesperada(self, message_id: str) -> None:
+    async def _concluir_ja_criada(self, msg: MensagemRegistrada) -> None:
+        comanda_id = msg.comanda_id
+        comanda = await self._uow.comandas.obter(comanda_id) if comanda_id is not None else None
+        await self._uow.bot.finalizar(msg.message_id, StatusMensagem.PROCESSADA, self._agora())
+        await self._uow.commit()
+        if comanda is not None and msg.resposta_status is not StatusResposta.ENVIADA:
+            total = formatar_dinheiro(total_comanda(comanda.itens))
+            await self._responder(msg, [textos.pedido_confirmado(comanda.id_persistido, total)])
+
+    async def _tratar_falha_inesperada(self, message_id: str) -> None:
         try:
             await self._uow.rollback()
-            await self._uow.bot.finalizar(
-                message_id, StatusMensagem.FALHOU, self._agora(), erro="erro_interno"
-            )
-            await self._uow.commit()
+            if not self._cfg.repetir_falhas:
+                await self._falhou_de_vez(message_id, "erro_interno")
+                return
+            msg = await self._uow.bot.obter_por_message_id(message_id)
+            if msg is not None and msg.tentativas < self._cfg.max_tentativas:
+                await self._uow.bot.devolver_a_fila(message_id)
+                await self._uow.commit()
+                return
+            await self._falhou_de_vez(message_id, "tentativas_esgotadas")
+            if msg is not None:
+                await self._publicar(
+                    [
+                        EventoAtendente(
+                            "falha_processamento", self._dados_handoff(msg.wa_id, "falha")
+                        )
+                    ]
+                )
         except Exception as erro:
             await self._uow.rollback()
             _log.error("bot: não foi possível registrar a falha (%s)", type(erro).__name__)
+
+    async def _falhou_de_vez(self, message_id: str, erro: str) -> None:
+        await self._uow.bot.finalizar(message_id, StatusMensagem.FALHOU, self._agora(), erro=erro)
+        await self._uow.commit()
+        telemetria.contar("bot_mensagem", status=str(StatusMensagem.FALHOU))

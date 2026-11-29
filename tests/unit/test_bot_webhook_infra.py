@@ -238,28 +238,23 @@ def test_schema_nao_tem_campo_de_preco_nem_total() -> None:
 # --- limites ------------------------------------------------------------------------------
 
 
-def test_limitador_janela_deslizante() -> None:
+async def test_limitador_janela_deslizante() -> None:
     t = {"v": 0.0}
     lim = LimitadorJanelaDeslizante(2, 100, relogio=lambda: t["v"])
-    assert [lim.registrar("a"), lim.registrar("a"), lim.registrar("a"), lim.registrar("a")] == [
-        "ok",
-        "ok",
-        "aviso",
-        "silencio",
-    ]
-    assert lim.registrar("b") == "ok"  # outro número não é afetado
+    assert [await lim.registrar("a") for _ in range(4)] == ["ok", "ok", "aviso", "silencio"]
+    assert await lim.registrar("b") == "ok"  # outro número não é afetado
     t["v"] = 101.0
-    assert lim.registrar("a") == "ok"  # a janela passou
+    assert await lim.registrar("a") == "ok"  # a janela passou
 
 
-def test_contador_gemini_diario() -> None:
+async def test_contador_gemini_diario() -> None:
     dia = {"v": date(2026, 11, 29)}
     c = ContadorGeminiDiario(2, hoje=lambda: dia["v"])
-    assert [c.consumir(), c.consumir(), c.consumir()] == [True, True, False]
-    assert c.usados_hoje() == 2 and c.teto() == 2
-    assert c.marcar_aviso_teto() is True and c.marcar_aviso_teto() is False
+    assert [await c.consumir() for _ in range(3)] == [True, True, False]
+    assert await c.usados_hoje() == 2 and c.teto() == 2
+    assert await c.marcar_aviso_teto() is True and await c.marcar_aviso_teto() is False
     dia["v"] = date(2026, 11, 30)
-    assert c.consumir() is True and c.marcar_aviso_teto() is True
+    assert await c.consumir() is True and await c.marcar_aviso_teto() is True
 
 
 async def test_broadcaster_entrega_aos_inscritos_e_sse_formata() -> None:
@@ -287,6 +282,9 @@ BASE: dict[str, Any] = {
     "database_url": "sqlite+aiosqlite:///:memory:",
     "secret_key": "x" * 40,
     "environment": "production",
+    "redis_url": "redis://:senha@redis:6379/0",
+    "allowed_hosts": ["api.acai.com.br"],
+    "metrics_token": "token-de-metricas",
 }
 SEGREDOS_OK: dict[str, Any] = {
     "bot_ativo": True,
@@ -331,3 +329,12 @@ def test_bot_desligado_nao_exige_segredos_e_segredo_nao_aparece_no_repr() -> Non
     com = _settings(**SEGREDOS_OK)
     assert "segredo" not in repr(com) and "chave" not in repr(com.model_dump())
     assert datetime.now(UTC)  # (apenas para manter o import usado em ambientes sem relógio fake)
+
+
+async def test_encerrar_fecha_os_streams_sse_no_desligamento() -> None:
+    b = Broadcaster()
+    fluxo = fluxo_sse(b, ping_s=5)
+    assert (await anext(fluxo)).startswith(": conectado")
+    b.encerrar()  # o servidor está desligando
+    assert [x async for x in fluxo] == []  # o stream termina em vez de esperar para sempre
+    assert b.inscritos == 0

@@ -11,6 +11,7 @@ jobs:
       DATABASE_URL: sqlite+aiosqlite:///:memory:
       SECRET_KEY: chave-de-ci-com-mais-de-trinta-e-dois-caracteres
       TEST_DATABASE_URL: postgresql+asyncpg://acai:acai@localhost:5432/acai
+      TEST_REDIS_URL: redis://localhost:6379/0
     services:
       postgres:
         image: postgres:16-alpine
@@ -22,6 +23,15 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U acai"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -38,7 +48,11 @@ jobs:
         run: alembic upgrade head
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
-      - name: Desce e sobe a migration do bot (0010)
+      - name: Desce e sobe as migrations novas (0012 -> 0010 -> head)
+        run: alembic downgrade 0010 && alembic upgrade head
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+      - name: Desce e sobe a migration do bot (0010) e as anteriores à Fase 6
         run: alembic downgrade 0009 && alembic upgrade head
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
@@ -46,6 +60,51 @@ jobs:
         run: alembic check
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+      - name: Backup e restore em banco novo (alembic check limpo)
+        run: sh deploy/teste_restore.sh
+        env:
+          DATABASE_URL_BASE: postgresql+asyncpg://acai:acai@localhost:5432
+      # Inclui os testes marcados `postgres` e `redis` (TEST_DATABASE_URL e TEST_REDIS_URL).
       - run: pytest -q
       - run: bandit -c pyproject.toml -r app -q
       - run: pip-audit
+
+  imagem:
+    runs-on: ubuntu-latest
+    needs: qualidade
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build da imagem (sem push)
+        run: >-
+          docker build -f docker/Dockerfile -t acai-api:ci
+          --build-arg GIT_SHA=${{ github.sha }} --build-arg APP_VERSION=ci .
+      - name: O container sobe e /health responde 200
+        run: |
+          docker run -d --name api-ci -p 8000:8000 \
+            -e DATABASE_URL=postgresql+asyncpg://u:p@127.0.0.1:1/x \
+            -e SECRET_KEY=chave-de-ci-com-mais-de-trinta-e-dois-caracteres \
+            acai-api:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/health && exit 0
+            sleep 1
+          done
+          docker logs api-ci
+          exit 1
+      - name: Trivy (falha em HIGH/CRITICAL com correção disponível)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: acai-api:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Valida o compose de produção
+        run: |
+          cp deploy/.env.prod.example deploy/.env.prod
+          IMAGE=acai-api TAG=ci POSTGRES_PASSWORD=x REDIS_PASSWORD=y DOMINIO=api.exemplo.com \
+            EMAIL_ACME=a@exemplo.com \
+            docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod config -q
+      - name: Valida o Caddyfile
+        run: >-
+          docker run --rm -e DOMINIO=api.exemplo.com -e EMAIL_ACME=a@exemplo.com
+          -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine
+          caddy validate --config /etc/caddy/Caddyfile

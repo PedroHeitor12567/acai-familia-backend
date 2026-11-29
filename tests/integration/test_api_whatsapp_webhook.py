@@ -196,3 +196,22 @@ def test_segredos_do_bot_nao_tem_valor_padrao() -> None:
     ):
         assert campos[nome].default is None
     assert campos["bot_ativo"].default is False
+
+
+async def test_webhook_so_grava_recebida_e_nao_processa(bot_ctx: BotCtx) -> None:
+    r = await bot_ctx.post(payload_texto("oi", message_id="wamid.fila"), processar=False)
+    assert r.status_code == 200
+    async with bot_ctx.factory() as s:
+        [m] = list(await s.scalars(select(WhatsappMensagemModel)))
+    assert m.status == "recebida" and m.tentativas == 0 and m.reservada_em is None
+    assert bot_ctx.mensageiro.enviadas == [] and bot_ctx.interpretador.textos_recebidos == []
+    assert await bot_ctx.processar() == 1  # só o worker processa
+    assert len(bot_ctx.mensageiro.enviadas) == 1
+
+
+async def test_webhook_nao_usa_background_tasks() -> None:
+    import inspect
+
+    from app.interfaces.http.routers import whatsapp_webhook
+
+    assert "BackgroundTasks" not in inspect.getsource(whatsapp_webhook)

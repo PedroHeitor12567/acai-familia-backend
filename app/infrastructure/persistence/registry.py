@@ -11,7 +11,18 @@ from app.infrastructure.persistence.cardapio import models as _cardapio
 from app.infrastructure.persistence.comandas import models as _comandas
 from app.infrastructure.persistence.estoque import models as _estoque
 from app.infrastructure.persistence.financeiro import models as _financeiro
+from app.infrastructure.persistence.seguranca import models as _seguranca
 from app.infrastructure.persistence.usuarios import models as _usuarios
 
 __all__ = ["Base"]
-_MODELOS = (_auditoria, _bot, _caixa, _cardapio, _comandas, _estoque, _financeiro, _usuarios)
+_MODELOS = (
+    _auditoria,
+    _bot,
+    _caixa,
+    _cardapio,
+    _comandas,
+    _estoque,
+    _financeiro,
+    _seguranca,
+    _usuarios,
+)

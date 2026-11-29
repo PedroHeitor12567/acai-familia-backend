@@ -1,0 +1,61 @@
+# HTTPS automático (Let's Encrypt) e proxy reverso da API.
+# `{$DOMINIO}` e `{$EMAIL_ACME}` vêm do ambiente do container (docker-compose.prod.yml).
+{
+	email {$EMAIL_ACME}
+}
+
+{$DOMINIO} {
+	encode zstd gzip
+
+	# /metrics só pela rede interna (o Prometheus fala direto com api:8000, com Bearer).
+	# Daqui para fora, nem a existência da rota aparece.
+	@metrics path /metrics /metrics/*
+	respond @metrics 404
+
+	# Limite de corpo também no proxy (a API impõe o mesmo, em stream).
+	request_body {
+		max_size 1MB
+	}
+
+	# SSE do painel: sem buffer, sem timeout de leitura curto.
+	@sse path /eventos/*
+	handle @sse {
+		reverse_proxy api:8000 {
+			flush_interval -1
+			transport http {
+				read_timeout 0
+				dial_timeout 5s
+			}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		reverse_proxy api:8000 {
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 35s
+				read_timeout 35s
+				write_timeout 35s
+			}
+			health_uri /health
+			health_interval 15s
+			# X-Forwarded-For/Proto/Host já são repassados pelo Caddy; a API só confia neles
+			# porque o IP do Caddy está em TRUSTED_PROXIES.
+		}
+	}
+
+	log {
+		output stdout
+		# Sem URI nem credenciais no log de acesso (o GET do webhook traz hub.verify_token na
+		# query). Rota e status ficam no log JSON da própria API, com request_id.
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+			}
+		}
+	}
+}

@@ -1,0 +1,6 @@
+# Scripts e configs rodam em Linux (container/servidor): sempre LF
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.Dockerfile text eol=lf
+Caddyfile text eol=lf
+*.yml text eol=lf

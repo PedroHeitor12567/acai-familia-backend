@@ -1,3 +1,13 @@
+# Desenvolvimento. Produção: deploy/docker-compose.prod.yml (outra senha, sem portas, com HTTPS).
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  env_file: .env
+  environment: &app-env
+    DATABASE_URL: postgresql+asyncpg://acai:acai@db:5432/acai
+    REDIS_URL: redis://redis:6379/0
+
 services:
   db:
     image: postgres:16-alpine
@@ -7,22 +17,51 @@ services:
       POSTGRES_DB: acai
     volumes:
       - pgdata:/var/lib/postgresql/data
+    # Só na máquina do desenvolvedor (o `.env.example` aponta para localhost:5432).
+    ports:
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U acai"]
       interval: 5s
       retries: 10
-  api:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql+asyncpg://acai:acai@db:5432/acai
+  redis:
+    image: redis:7-alpine
+    # appendonly: o teto diário do Gemini não zera se o container reiniciar.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+  # Roda uma vez e sai: aplica as migrations antes de api e worker subirem.
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
     depends_on:
       db:
         condition: service_healthy
+  api:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     ports:
       - "8000:8000"
+  # Consome a fila do bot (a API só grava a mensagem e responde 200).
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
   # Login por QR code (WHATSAPP_PROVIDER=evolution). Só sobe com:
   #   docker compose --profile qrcode up -d
   # Gateway NÃO oficial (Baileys): viola os termos do WhatsApp, o número pode ser banido.
@@ -50,4 +89,5 @@ services:
     # Sem `ports`: só a API (mesma rede do compose) fala com o gateway.
 volumes:
   pgdata:
+  redisdata:
   evolution_instances:

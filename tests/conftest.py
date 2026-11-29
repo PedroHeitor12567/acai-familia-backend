@@ -18,7 +18,10 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
 )
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
+from app.application.bot.use_cases.worker import ReivindicarEProcessar  # noqa: E402
 from app.bootstrap.container import (  # noqa: E402
+    build_processar_mensagem,
+    build_uow_factory,
     get_bot_session_factory,
     get_contador,
     get_db,
@@ -28,6 +31,7 @@ from app.bootstrap.container import (  # noqa: E402
     get_login_throttle,
     get_mensageiro,
     get_notificador,
+    get_refresh_throttle_singleton,
 )
 from app.config import Settings, get_settings  # noqa: E402
 from app.domain.usuarios.entities import Papel, Usuario  # noqa: E402
@@ -84,6 +88,7 @@ async def client(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[Asy
 
     app.dependency_overrides[get_db] = _db
     get_login_throttle().zerar_tudo()
+    get_refresh_throttle_singleton().zerar_tudo()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
@@ -167,6 +172,7 @@ async def pg_client(pg_session: AsyncSession) -> AsyncIterator[AsyncClient]:
 
     app.dependency_overrides[get_db] = _db
     get_login_throttle().zerar_tudo()
+    get_refresh_throttle_singleton().zerar_tudo()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
@@ -183,10 +189,38 @@ class BotCtx:
     notificador: FakeNotificador
     interpretador: FakeInterpretador
     sem: Semente
+    settings: Settings
+    limitador: LimitadorJanelaDeslizante
+    contador: ContadorGeminiDiario
     ativo: bool = True
+    repetir_falhas: bool = False
+
+    async def processar(self) -> int:
+        """Roda o worker até a fila esvaziar (o webhook só grava `recebida`)."""
+        passo = ReivindicarEProcessar(
+            build_uow_factory(self.factory),
+            lambda uow: build_processar_mensagem(
+                uow,
+                self.settings,
+                self.mensageiro,
+                self.interpretador,
+                self.notificador,
+                self.limitador,
+                self.contador,
+                repetir_falhas=self.repetir_falhas,
+            ),
+        )
+        total = 0
+        while await passo.executar():
+            total += 1
+        return total
 
     async def post(
-        self, payload: dict[str, Any], *, assinatura: str | None | bool = True
+        self,
+        payload: dict[str, Any],
+        *,
+        assinatura: str | None | bool = True,
+        processar: bool = True,
     ) -> Response:
         corpo = corpo_json(payload)
         headers = {"Content-Type": "application/json"}
@@ -194,7 +228,10 @@ class BotCtx:
             headers["X-Hub-Signature-256"] = assinar(corpo)
         elif isinstance(assinatura, str):
             headers["X-Hub-Signature-256"] = assinatura
-        return await self.client.post("/webhooks/whatsapp", content=corpo, headers=headers)
+        resposta = await self.client.post("/webhooks/whatsapp", content=corpo, headers=headers)
+        if processar:
+            await self.processar()
+        return resposta
 
 
 @pytest.fixture
@@ -214,6 +251,8 @@ async def bot_ctx(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[Bo
         whatsapp_phone_number_id="123",
         gemini_api_key="chave-de-teste",
     )
+    limitador = LimitadorJanelaDeslizante(settings.bot_rate_limit_msgs, 600)
+    contador = ContadorGeminiDiario(settings.bot_gemini_max_dia)
     ctx = BotCtx(
         client=None,  # type: ignore[arg-type]
         app=app,
@@ -222,14 +261,15 @@ async def bot_ctx(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[Bo
         notificador=FakeNotificador(),
         interpretador=FakeInterpretador(so_intencao("outro")),
         sem=sem,
+        settings=settings,
+        limitador=limitador,
+        contador=contador,
     )
 
     async def _db() -> AsyncIterator[AsyncSession]:
         async with factory() as s:
             yield s
 
-    limitador = LimitadorJanelaDeslizante(settings.bot_rate_limit_msgs, 600)
-    contador = ContadorGeminiDiario(settings.bot_gemini_max_dia)
     app.dependency_overrides[get_db] = _db
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_bot_session_factory] = lambda: factory
@@ -239,6 +279,7 @@ async def bot_ctx(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[Bo
     app.dependency_overrides[get_limitador] = lambda: limitador
     app.dependency_overrides[get_contador] = lambda: contador
     get_login_throttle().zerar_tudo()
+    get_refresh_throttle_singleton().zerar_tudo()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         ctx.client = c
         yield ctx

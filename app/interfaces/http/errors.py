@@ -130,6 +130,19 @@ def _texto_estoque_insuficiente(exc: EstoqueInsuficiente) -> str:
 
 
 def register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(Exception)
+    async def _erro_interno(request: Request, _: Exception) -> JSONResponse:
+        """Exceção não tratada: resposta sem stacktrace; o traceback já foi para o log (com o
+        mesmo `request_id`) no middleware de contexto."""
+        rid = getattr(request.state, "request_id", None)
+        corpo: dict[str, object] = {
+            "code": "erro_interno",
+            "detail": "Erro interno. Informe o request_id ao suporte.",
+            "request_id": rid,
+        }
+        cabecalhos = {"X-Request-ID": rid} if rid else None
+        return JSONResponse(status_code=500, content=corpo, headers=cabecalhos)
+
     @app.exception_handler(CredenciaisInvalidas)
     async def _cred(_: Request, __: CredenciaisInvalidas) -> JSONResponse:
         return _resp(401, "credenciais_invalidas", "Credenciais inválidas")

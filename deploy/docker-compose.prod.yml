@@ -1,0 +1,165 @@
+# Produção em uma VPS com Docker Compose + Caddy (HTTPS automático).
+#
+#   cp deploy/.env.prod.example deploy/.env.prod   # e preencha TODOS os valores
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod pull
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod run --rm migrate
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d
+#
+# Nada aqui tem credencial padrão: `${VAR:?}` faz o compose recusar subir se faltar valor.
+# Banco e Redis NÃO publicam porta: só a rede interna `dados` os enxerga.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-app: &app
+  image: ${IMAGE:?defina IMAGE (ex.: ghcr.io/org/acai-familia-backend)}:${TAG:?defina TAG}
+  env_file: .env.prod
+  environment: &app-env
+    ENVIRONMENT: production
+    DATABASE_URL: postgresql+asyncpg://acai:${POSTGRES_PASSWORD:?}@db:5432/acai
+    REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+  restart: unless-stopped
+  logging: *logging
+  networks: [dados, externa]
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: acai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: acai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U acai -d acai"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1g}
+    logging: *logging
+    networks: [dados]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # appendonly: o teto diário do Gemini não zera num restart do container.
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256m}
+    logging: *logging
+    networks: [dados]
+
+  # Roda uma vez e sai (`docker compose run --rm migrate`). api e worker só sobem depois.
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [dados]
+
+  api:
+    <<: *app
+    # Um worker uvicorn por container: escala subindo réplicas, não processos.
+    command: ["python", "-m", "app.serve"]
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512m}
+    networks: [dados, externa, web]
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    stop_grace_period: 40s  # BOT_WORKER_SHUTDOWN_S (30) + folga: termina a mensagem em curso
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      # Sem porta: confere o heartbeat que o próprio worker grava no Redis (TTL 30 s).
+      test: ["CMD", "python", "-c", "import os,sys,redis; r=redis.Redis.from_url(os.environ['REDIS_URL']); sys.exit(0 if r.exists('acai:production:worker:heartbeat') else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512m}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMINIO: ${DOMINIO:?defina o domínio (ex.: api.seudominio.com.br)}
+      EMAIL_ACME: ${EMAIL_ACME:?e-mail para o Let's Encrypt}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api: {condition: service_healthy}
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128m}
+    logging: *logging
+    networks: [web, externa]
+
+  # Backup diário (`docker compose --profile backup run --rm backup`, via cron do host).
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      dockerfile: backup.Dockerfile
+    restart: "no"
+    env_file: .env.prod
+    environment:
+      PGHOST: db
+      PGUSER: acai
+      PGDATABASE: acai
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+    depends_on:
+      db: {condition: service_healthy}
+    logging: *logging
+    networks: [dados, externa]
+
+networks:
+  # `internal`: sem rota para a internet. Só aqui vivem banco e Redis.
+  dados:
+    internal: true
+  externa: {}  # saída para Meta, Gemini e Let's Encrypt
+  web: {}  # caddy <-> api
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

@@ -82,7 +82,9 @@ async def _post(ctx: BotCtx, payload: dict[str, Any], segredo: str | None = SEGR
     headers = {"Content-Type": "application/json"}
     if segredo is not None:
         headers["x-webhook-secret"] = segredo
-    return await ctx.client.post(URL, content=corpo_json(payload), headers=headers)
+    resposta = await ctx.client.post(URL, content=corpo_json(payload), headers=headers)
+    await ctx.processar()
+    return resposta
 
 
 async def _registros(ctx: BotCtx) -> int:

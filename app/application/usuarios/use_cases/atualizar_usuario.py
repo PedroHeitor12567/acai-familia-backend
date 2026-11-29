@@ -1,12 +1,14 @@
 from typing import Any
 
 from app.application.unit_of_work import UnitOfWork
+from app.application.usuarios.use_cases.encerrar_sessao import revogar_sessoes
 from app.domain.exceptions import (
     EmailJaCadastrado,
     OperacaoNaoPermitida,
     PermissaoNegada,
     UsuarioNaoEncontrado,
 )
+from app.domain.seguranca.refresh import MotivoRevogacao
 from app.domain.usuarios.entities import Papel, Usuario
 
 
@@ -55,5 +57,9 @@ class AtualizarUsuario:
         await self._uow.auditoria.registrar(
             ator.id_persistido, "atualizar", "usuario", str(usuario_id), diff
         )
+        if "papel" in diff:
+            await revogar_sessoes(
+                self._uow, usuario_id, MotivoRevogacao.PAPEL_ALTERADO, ator.id_persistido
+            )
         await self._uow.commit()
         return atualizado

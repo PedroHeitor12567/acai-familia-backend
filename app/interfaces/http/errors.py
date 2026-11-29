@@ -3,8 +3,10 @@ from fastapi.responses import JSONResponse
 
 from app.domain.exceptions import (
     AssinaturaInvalida,
+    CodigoPareamentoInvalido,
     ConexaoNaoSuportada,
     CredenciaisInvalidas,
+    DispositivoNaoEncontrado,
     EmailJaCadastrado,
     EstoqueInsuficiente,
     EstoqueInsuficienteNoFechamento,
@@ -156,6 +158,18 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(PermissaoNegada)
     async def _perm(_: Request, __: PermissaoNegada) -> JSONResponse:
         return _resp(403, "permissao_negada", "Sem permissão para esta ação")
+
+    @app.exception_handler(CodigoPareamentoInvalido)
+    async def _pareamento(_: Request, __: CodigoPareamentoInvalido) -> JSONResponse:
+        return _resp(
+            400,
+            "codigo_pareamento_invalido",
+            "Código inválido, expirado ou já usado. Gere outro QR.",
+        )
+
+    @app.exception_handler(DispositivoNaoEncontrado)
+    async def _dispositivo(_: Request, __: DispositivoNaoEncontrado) -> JSONResponse:
+        return _resp(404, "dispositivo_nao_encontrado", "Dispositivo não encontrado")
 
     @app.exception_handler(AssinaturaInvalida)
     async def _assinatura(_: Request, __: AssinaturaInvalida) -> JSONResponse:

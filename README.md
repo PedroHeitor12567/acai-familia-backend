@@ -473,6 +473,38 @@ A tabela `whatsapp_mensagens` é a fila. O worker (`python -m app.worker`, mesma
 `GET /bot/status` ganhou `fila_pendente`, `mais_antiga_s` e `worker_ativo` (heartbeat no Redis, TTL
 30 s; `null` sem Redis). `WORKER_EMBUTIDO=true` roda o loop dentro da API (só para desenvolvimento).
 
+## Avisos no celular por QR code
+
+O PC do balcão gera um QR; o celular lê, vira um **dispositivo pareado** e passa a receber os avisos
+do bot (novo pedido, cliente pediu atendente, falhas) e a ver as comandas abertas, mesmo longe do
+balcão. O back não gera a imagem do QR: o front monta `<origem do front>/parear?c=<codigo>`.
+
+| Quem | Rota | Para quê |
+|---|---|---|
+| Balcão (login) | `POST /dispositivos/pareamento` | gera o código do QR (uso único, 2 min) |
+| Celular (sem login) | `POST /dispositivos/pareamento/confirmar` `{codigo, nome?}` | troca o código pelo `token` (devolvido uma vez) |
+| Balcão (login) | `GET /dispositivos`, `DELETE /dispositivos/{id}` | lista e revoga celulares |
+| Celular (`Bearer <token>`) | `GET /dispositivos/eu` | valida o token (401 = revogado: peça novo QR) |
+| Celular | `GET /dispositivos/eu/eventos` | o mesmo SSE de `/eventos/pedidos` |
+| Celular | `GET /dispositivos/eu/comandas-abertas?origem=` | pedidos abertos (padrão: WhatsApp); só leitura |
+| Celular | `GET /dispositivos/eu/push/chave`, `PUT`/`DELETE /dispositivos/eu/push` | Web Push (abaixo) |
+
+Segurança: o código e o token têm 256 bits e só o hash vai ao banco; o código é queimado numa única
+instrução SQL (sem corrida). O token do celular **só** abre as rotas `/dispositivos/eu/*`: não vale
+em `/comandas`, `/caixa` etc. (e o JWT do operador não vale como token de celular). O celular age
+com a permissão de quem gerou o QR: se esse usuário for desativado ou perder o papel operacional, o
+celular cai (401). Revogar é imediato nas chamadas novas; um stream SSE já aberto só termina quando
+reconecta. Pareamentos nunca confirmados e dispositivos revogados são apagados pela manutenção.
+
+**Web Push (tela bloqueada).** O SSE só funciona com o app aberto no celular. Para avisar com a tela
+bloqueada, configure as chaves VAPID (`python -m scripts.gerar_vapid` e as variáveis
+`VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_SUBJECT` no `.env`). Sem elas
+`GET /dispositivos/eu/push/chave` devolve `chave_publica: null` e o front usa só o SSE. O front
+registra um service worker, faz `pushManager.subscribe({ applicationServerKey: chave_publica })` e
+envia o `PushSubscription.toJSON()` em `PUT /dispositivos/eu/push`. O payload do push é
+`{tipo, titulo, corpo}`, sem telefone nem texto do cliente. Requer HTTPS (o Caddy da Fase 6 já
+cobre) e, no iPhone, o app instalado na tela inicial (PWA).
+
 ## Produção (Fase 6)
 
 Runbook completo em [`docs/operacao.md`](docs/operacao.md). Resumo:

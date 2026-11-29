@@ -9,6 +9,7 @@ from app.infrastructure.persistence.bot import models as _bot
 from app.infrastructure.persistence.caixa import models as _caixa
 from app.infrastructure.persistence.cardapio import models as _cardapio
 from app.infrastructure.persistence.comandas import models as _comandas
+from app.infrastructure.persistence.dispositivos import models as _dispositivos
 from app.infrastructure.persistence.estoque import models as _estoque
 from app.infrastructure.persistence.financeiro import models as _financeiro
 from app.infrastructure.persistence.seguranca import models as _seguranca
@@ -21,6 +22,7 @@ _MODELOS = (
     _caixa,
     _cardapio,
     _comandas,
+    _dispositivos,
     _estoque,
     _financeiro,
     _seguranca,

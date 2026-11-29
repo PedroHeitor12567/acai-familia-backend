@@ -1,5 +1,6 @@
 from typing import Protocol
 
+from app.application.bot.ports import BotRepository
 from app.application.caixa.ports import CaixaRepository
 from app.application.cardapio.ports import CardapioRepository
 from app.application.comandas.ports import ComandaRepository
@@ -37,6 +38,9 @@ class UnitOfWork(Protocol):
 
     @property
     def financeiro(self) -> FinanceiroRepository: ...
+
+    @property
+    def bot(self) -> BotRepository: ...
 
     @property
     def auditoria(self) -> Auditoria: ...

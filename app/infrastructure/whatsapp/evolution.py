@@ -98,6 +98,13 @@ class EvolutionGateway:
     # --- ConexaoWhatsapp --------------------------------------------------------------------
 
     async def estado(self) -> EstadoConexao:
+        try:
+            return await self._estado()
+        except GatewayIndisponivel as erro:
+            _log.warning("bot: gateway indisponível em estado (%s)", erro)
+            raise
+
+    async def _estado(self) -> EstadoConexao:
         r = await self._chamar("GET", f"/instance/connectionState/{self._instancia}")
         if r.status_code == 404:
             return EstadoConexao("desconectado")
@@ -108,7 +115,15 @@ class EvolutionGateway:
         return EstadoConexao(status, None, numero)
 
     async def iniciar(self) -> EstadoConexao:
-        atual = await self.estado()
+        try:
+            return await self._iniciar()
+        except GatewayIndisponivel as erro:
+            # `erro` é só o código (http_403) ou o tipo da exceção: sem chave, URL nem corpo.
+            _log.warning("bot: gateway indisponível ao iniciar a conexão (%s)", erro)
+            raise
+
+    async def _iniciar(self) -> EstadoConexao:
+        atual = await self._estado()
         if atual.status == "conectado":
             return atual
         if atual.status == "desconectado":

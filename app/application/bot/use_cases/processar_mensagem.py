@@ -394,8 +394,10 @@ class ProcessarMensagem:
                     await self._mensageiro.enviar_texto(wa_id, texto)
                     telemetria.contar("whatsapp_envio", resultado="ok")
                     break
-                except EnvioFalhou:
+                except EnvioFalhou as erro:
                     telemetria.contar("whatsapp_envio", resultado="falha")
+                    # `erro` é só o código (ex.: http_400) ou o tipo da exceção: sem dado do cliente.
+                    _log.warning("bot: falha ao enviar a resposta (%s, tentativa %d)", erro, tentativa)
                     if tentativa == 2:
                         return StatusResposta.FALHOU
         return StatusResposta.ENVIADA

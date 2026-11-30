@@ -8,6 +8,7 @@ A chave da API só vai no header `apikey`; nada daqui (chave, URL, corpo) é log
 mensagem das exceções.
 """
 
+import logging
 from typing import Any
 
 import httpx
@@ -17,6 +18,8 @@ from app.domain.bot.entidades import MensagemEntrada
 from app.domain.bot.erros import EnvioFalhou
 from app.domain.bot.regras import mascarar_wa_id
 from app.domain.exceptions import GatewayIndisponivel
+
+_log = logging.getLogger("app.bot")
 
 EVENTOS = ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"]
 CABECALHO_SEGREDO = "x-webhook-secret"
@@ -209,7 +212,29 @@ def extrair_mensagens_evolution(payload: Any) -> list[MensagemEntrada]:
         mensagem = _mensagem(bruta)
         if mensagem is not None:
             encontradas.append(mensagem)
+        else:
+            # O webhook responde 200 mesmo assim: sem este log, o descarte seria invisível.
+            _log.warning("bot: mensagem do gateway descartada (%s)", _motivo_descarte(bruta))
     return encontradas
+
+
+def _motivo_descarte(bruta: Any) -> str:
+    """Só categorias e sufixos de JID: nenhum número, nome ou texto do cliente."""
+    if not isinstance(bruta, dict):
+        return "formato"
+    chave = bruta.get("key")
+    if not isinstance(chave, dict):
+        return "sem_key"
+    if chave.get("fromMe") is True:
+        return "from_me"
+    jids = {
+        campo: str(chave[campo]).split("@")[-1]
+        for campo in ("remoteJid", "remoteJidAlt", "senderPn")
+        if isinstance(chave.get(campo), str) and "@" in chave[campo]
+    }
+    if _jid_de_usuario(chave) is None:
+        return f"jid_sem_numero {jids}"
+    return f"tipo_ignorado {bruta.get('messageType')}"
 
 
 def _mensagem(bruta: Any) -> MensagemEntrada | None:

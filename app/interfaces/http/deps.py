@@ -55,6 +55,7 @@ from app.application.comandas.use_cases.fechamento import CancelarComanda, Fecha
 from app.application.comandas.use_cases.itens import AdicionarItem, AtualizarItem, RemoverItem
 from app.application.dashboard.contas import ObterPosicaoContas
 from app.application.dashboard.estoque_critico import ObterEstoqueCritico
+from app.application.dashboard.exportacao import ExportarRelatorio
 from app.application.dashboard.fluxo_caixa import ObterFluxoCaixa
 from app.application.dashboard.mais_vendidos import ObterMaisVendidos
 from app.application.dashboard.resumo_vendas import ObterResumoVendas
@@ -284,6 +285,7 @@ ObterEstoqueCriticoDep = Annotated[
 ]
 ObterFluxoCaixaDep = Annotated[ObterFluxoCaixa, Depends(consulta_de_uso(ObterFluxoCaixa))]
 ObterPosicaoContasDep = Annotated[ObterPosicaoContas, Depends(consulta_de_uso(ObterPosicaoContas))]
+ExportarRelatorioDep = Annotated[ExportarRelatorio, Depends(consulta_de_uso(ExportarRelatorio))]
 
 
 async def get_current_user(

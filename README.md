@@ -261,6 +261,12 @@ completa sobre o PostgreSQL. Cada fase nova deve trazer ao menos um fluxo e2e no
   | `/dashboard/estoque/critico` | `nivel` (`zerado`\|`critico`), `limit`, `offset` | insumos críticos + `total_zerados`/`total_criticos` |
   | `/dashboard/financeiro/fluxo-caixa` | `de`, `ate`, `agrupamento`, `incluir_projecao` | realizado por bucket, resultado, saídas por categoria e, opcional, projeção |
   | `/dashboard/financeiro/contas` | – | posição de pagar/receber de hoje e os 10 próximos vencimentos |
+  | `/dashboard/exportar/{relatorio}` | `formato` (`csv`\|`pdf`), mais os parâmetros do relatório | download de `vendas`, `mais-vendidos`, `formas-pagamento`, `vendas-por-hora`, `estoque-critico` ou `fluxo-caixa` |
+
+  **Exportação.** Usa os mesmos casos de uso (e portanto as mesmas validações e permissão de
+  gestor) das consultas acima. O CSV sai em UTF-8 com BOM, separador `;` e vírgula decimal, para o
+  Excel em português abrir direto; textos que começam com `=`, `+`, `-` ou `@` recebem um `'` na
+  frente (CSV injection). O PDF (fpdf2, fontes embutidas) leva título, período, tabela e totais.
 
   **Período e fuso.** `de`/`ate` são datas **inclusivas** no fuso `TIMEZONE`. Padrão: últimos 30
   dias até hoje. A consulta usa `[de 00:00 local, ate+1 00:00 local)` convertido para UTC, então uma

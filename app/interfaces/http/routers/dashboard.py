@@ -1,14 +1,22 @@
 """Dashboard: 100% leitura, restrito a admin e gerente. Nada aqui grava dado ou auditoria."""
 
-from datetime import date
+from datetime import date, datetime
+from enum import StrEnum
 from typing import Annotated
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 
+from app.application.dashboard.exportacao import TipoRelatorio
+from app.bootstrap.container import SettingsDep
 from app.domain.dashboard.calculos import ZERO
 from app.domain.dashboard.modelos import NivelEstoque, OrdenarPor
 from app.domain.dashboard.periodo import Agrupamento
+from app.infrastructure.exportacao.csv_exportador import gerar_csv
+from app.infrastructure.exportacao.pdf_exportador import gerar_pdf
 from app.interfaces.http.deps import (
+    ExportarRelatorioDep,
     GestorDep,
     HojeDep,
     ObterEstoqueCriticoDep,
@@ -148,3 +156,53 @@ async def fluxo_caixa(
 @router.get("/financeiro/contas", response_model=ContasOut)
 async def contas(ator: GestorDep, caso: ObterPosicaoContasDep, hoje: HojeDep) -> ContasOut:
     return ContasOut.de_contas(await caso.executar(ator, hoje))
+
+
+class FormatoExportacao(StrEnum):
+    CSV = "csv"
+    PDF = "pdf"
+
+
+_MEDIA = {
+    FormatoExportacao.CSV: "text/csv; charset=utf-8",
+    FormatoExportacao.PDF: "application/pdf",
+}
+
+
+@router.get(
+    "/exportar/{relatorio}",
+    summary="Exporta um relatório do dashboard em CSV ou PDF",
+    response_class=Response,
+    responses={200: {"content": {"text/csv": {}, "application/pdf": {}}}},
+)
+async def exportar(
+    relatorio: TipoRelatorio,
+    ator: GestorDep,
+    caso: ExportarRelatorioDep,
+    hoje: HojeDep,
+    settings: SettingsDep,
+    formato: FormatoExportacao = FormatoExportacao.CSV,
+    de: De = None,
+    ate: Ate = None,
+    agrupamento: Agrupamento = Agrupamento.DIA,
+    limite: Annotated[int, Query(ge=1, le=50)] = 10,
+    ordenar_por: OrdenarPor = OrdenarPor.QUANTIDADE,
+    nivel: NivelEstoque | None = None,
+    incluir_projecao: bool = False,
+) -> Response:
+    """Os parâmetros são os dos endpoints de consulta correspondentes e valem só para os
+    relatórios a que se aplicam (`limite`/`ordenar_por` em `mais-vendidos`, `nivel` em
+    `estoque-critico`, `incluir_projecao` em `fluxo-caixa`)."""
+    dados = await caso.executar(
+        ator, relatorio, de, ate, hoje, agrupamento, limite, ordenar_por, nivel, incluir_projecao
+    )
+    if formato is FormatoExportacao.CSV:
+        conteudo = gerar_csv(dados)
+    else:
+        conteudo = gerar_pdf(dados, gerado_em=datetime.now(ZoneInfo(settings.timezone)))
+    nome = quote(f"{dados.arquivo}.{formato.value}")
+    return Response(
+        conteudo,
+        media_type=_MEDIA[formato],
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )

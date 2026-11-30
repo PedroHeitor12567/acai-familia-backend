@@ -58,6 +58,8 @@ def mascarar_wa_id(wa_id: str) -> str:
     digitos = "".join(c for c in wa_id if c.isdigit())
     if len(digitos) < 6:
         return "••••"
+    if wa_id.endswith("@lid"):  # identificador oculto, não é telefone
+        return f"WhatsApp ••••{digitos[-4:]}"
     return f"+{digitos[:2]} •• •••••-{digitos[-4:]}"
 
 

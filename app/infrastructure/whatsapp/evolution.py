@@ -25,6 +25,7 @@ EVENTOS = ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"]
 CABECALHO_SEGREDO = "x-webhook-secret"
 _PREFIXO_PNG = "data:image/png;base64,"
 _USUARIO = "@s.whatsapp.net"
+_LID = "@lid"
 # Tipos que não são mensagem do cliente: não geram resposta nenhuma.
 _IGNORADOS = {
     "protocolMessage",
@@ -257,7 +258,7 @@ def _mensagem(bruta: Any) -> MensagemEntrada | None:
     nome = bruta.get("pushName")
     return MensagemEntrada(
         message_id=message_id,
-        wa_id=jid.split("@")[0],
+        wa_id=_wa_id(jid),
         tipo="text" if texto is not None else tipo_bruto[:20],
         texto=texto,
         nome_perfil=nome if isinstance(nome, str) else None,
@@ -265,12 +266,23 @@ def _mensagem(bruta: Any) -> MensagemEntrada | None:
 
 
 def _jid_de_usuario(chave: dict[str, Any]) -> str | None:
-    """Só conversa 1:1 (`@s.whatsapp.net`). Contatos `@lid` valem se o gateway informar o número."""
+    """Só conversa 1:1. Prefere o número real (`@s.whatsapp.net`); se o gateway só informar o
+    identificador oculto (`@lid`), usa-o: é o único endereço para onde dá para responder."""
     for campo in ("remoteJid", "remoteJidAlt", "senderPn"):
         jid = chave.get(campo)
         if isinstance(jid, str) and jid.endswith(_USUARIO) and jid.split("@")[0].isdigit():
             return jid
+    for campo in ("remoteJid", "remoteJidAlt", "senderPn"):
+        jid = chave.get(campo)
+        if isinstance(jid, str) and jid.endswith(_LID) and jid.split("@")[0].isdigit():
+            return jid
     return None
+
+
+def _wa_id(jid: str) -> str:
+    """Número puro para `@s.whatsapp.net`; `<id>@lid` mantém o sufixo (senão a resposta iria
+    para um número que não existe)."""
+    return jid if jid.endswith(_LID) else jid.split("@")[0]
 
 
 def _texto(conteudo: dict[str, Any]) -> str | None:
